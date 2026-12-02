@@ -12,7 +12,7 @@
 #include <vector>
 #include "archive_io.h"
 extern "C" {
-#include "miniz/miniz.h"
+#include "../X-Store/miniz/miniz.h"
 }
 
 extern "C" {
@@ -508,6 +508,5 @@ bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn 
     if (logFn) logFn("\x8D" "Archive Error: Unrecognized archive signature\x9D" "\n");
     return false;
 }
-
 
 

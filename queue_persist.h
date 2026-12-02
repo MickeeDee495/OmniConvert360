@@ -75,9 +75,9 @@ static void ExecuteConversionBatch(const std::vector<QueueItem> &queue, std::vec
         if (completed[q]) continue;
         ClearScreen();
         LogPrintf("[%u/%u] Converting %s...\n\n", (unsigned int)(q + 1), (unsigned int)queue.size(), queue[q].displayName.c_str());
-        int rc = (outMode == 4) ? PatchGodStorageIcon(queue[q].sourcePath.c_str(), LogPrintf) : ConvertUniversal(queue[q].sourcePath.c_str(), destDrive, outMode, cfg.gamesDir.c_str(), cfg.xgamesDir.c_str(), cfg.isosDir.c_str(), queue[q].displayName.c_str(), LogPrintf);
+        int rc = (outMode == 4 || outMode == 5) ? PatchGodStorageIconWithOptions(queue[q].sourcePath.c_str(), queue[q].customTitle.empty() ? NULL : queue[q].customTitle.c_str(), queue[q].customPng.empty() ? NULL : &queue[q].customPng.front(), (unsigned int)queue[q].customPng.size(), LogPrintf) : ConvertUniversal(queue[q].sourcePath.c_str(), destDrive, outMode, cfg.gamesDir.c_str(), cfg.xgamesDir.c_str(), cfg.isosDir.c_str(), queue[q].displayName.c_str(), LogPrintf);
         if (rc == 0 || rc == 2) {
-            if (rc == 0 && outMode != 4 && queue[q].deleteAfter) DeletePathRecursive(queue[q].sourcePath.c_str());
+            if (rc == 0 && (outMode != 4 && outMode != 5) && queue[q].deleteAfter) DeletePathRecursive(queue[q].sourcePath.c_str());
             completed[q] = true;
             WriteQueueStateFile(queue, completed, destDrive, outMode);
         } else {

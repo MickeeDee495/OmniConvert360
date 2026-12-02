@@ -70,12 +70,3 @@ with open(cfg_out, "w", encoding="ascii") as f:
 
 run_tool("imagexex.exe", ["/nologo", f"/CONFIG:{cfg_out}", f"/IN:{os.path.join(OUT, 'ISO2GOD.pe')}", f"/OUT:{xex_out}"])
 print("SUCCESS! Built", xex_out)
-
-
-
-
-
-
-
-
-
