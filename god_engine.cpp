@@ -1289,6 +1289,15 @@ static void ExtractXbeXtimagePng(DiscStream *disc, uint32_t sec, uint32_t sz, co
             for (UINT pIdx = 0; pIdx < dim * dim && (pIdx * 4 + 3) < dxtBytes; ++pIdx) {
                 dstPixels[pIdx] = ((uint32_t)src[pIdx*4+3] << 24) | ((uint32_t)src[pIdx*4+2] << 16) | ((uint32_t)src[pIdx*4+1] << 8) | (uint32_t)src[pIdx*4+0];
             }
+        } else if (mode == 4) {
+            for (UINT pIdx = 0; pIdx < dim * dim && (pIdx * 2 + 1) < dxtBytes; ++pIdx) {
+                uint16_t v = (uint16_t)src[pIdx*2] | ((uint16_t)src[pIdx*2+1] << 8);
+                uint32_t a = ((v >> 12) & 0xFU) * 17U;
+                uint32_t r = ((v >> 8) & 0xFU) * 17U;
+                uint32_t g = ((v >> 4) & 0xFU) * 17U;
+                uint32_t b = (v & 0xFU) * 17U;
+                dstPixels[pIdx] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
         } else {
             UINT blkStride = (mode == 3) ? 16 : 8;
             UINT bw = dim / 4, bh = dim / 4;
@@ -1904,17 +1913,38 @@ static void ResolveAndWriteGodIconAndHash(
     bool allowExistingHdrCand,
     GodLogCallback logFn
 );
+static DiscStream *OpenGodDiscStreamHelper(const char *hdrPath);
 int ConvertToGodStandalone(const char *sourcePath, const char *contentRoot, const char *fallbackTitle, GodLogCallback logFn) {
     DiscStream *disc = NULL;
-    DWORD attr = GetFileAttributesA(sourcePath);
-    if (attr == INVALID_FILE_ATTRIBUTES) {
+    bool srcIsCdrom = (_strnicmp(sourcePath, "Cdrom0:", 7) == 0);
+    DWORD attr = srcIsCdrom ? FILE_ATTRIBUTE_NORMAL : GetFileAttributesA(sourcePath);
+    if (!srcIsCdrom && attr == INVALID_FILE_ATTRIBUTES) {
         if (logFn) logFn("\x8D" "Error:\x9D" " Source path not found: %s\n", sourcePath);
         return 1;
     }
 
-    if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+    bool srcIsDir = !srcIsCdrom && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    std::string godDataDir = std::string(sourcePath) + ".data";
+    DWORD godDataAttr = (!srcIsCdrom && !srcIsDir) ? GetFileAttributesA(godDataDir.c_str()) : INVALID_FILE_ATTRIBUTES;
+    bool srcIsGod = (godDataAttr != INVALID_FILE_ATTRIBUTES && (godDataAttr & FILE_ATTRIBUTE_DIRECTORY));
+
+    if (srcIsCdrom) {
+        RawCdromStream *cd = new RawCdromStream();
+        if (!cd->Open(logFn)) {
+            delete cd;
+            if (logFn) logFn("\x8D" "Error:\x9D" " Cannot read optical disc Cdrom0:\n");
+            return 1;
+        }
+        disc = cd;
+    } else if (srcIsDir) {
         if (logFn) logFn("Scanning extracted folder: %s...\n", sourcePath);
         disc = new VirtualFolderStream(sourcePath, logFn); if (logFn) { logFn("  Folder scan complete!\n"); fflush(stdout); }
+    } else if (srcIsGod) {
+        disc = OpenGodDiscStreamHelper(sourcePath);
+        if (!disc) {
+            if (logFn) logFn("\x8D" "Error:\x9D" " Invalid or unreadable GOD package: %s\n", sourcePath);
+            return 1;
+        }
     } else {
         SplitIsoStream *iso = new SplitIsoStream();
         if (!iso->Open(sourcePath)) {
@@ -2073,7 +2103,7 @@ int ConvertToGodStandalone(const char *sourcePath, const char *contentRoot, cons
     std::vector<char> tidHexV(16, 0), midHexV(40, 0), dispTitleV(128, 0);
     char *tidHex = &tidHexV.front(), *midHex = &midHexV.front(), *dispTitle = &dispTitleV.front();
     for (int ti = 0; ti < 127 && meta.titleName[ti]; ++ti) dispTitle[ti] = (meta.titleName[ti] >= 32 && meta.titleName[ti] < 127) ? (char)meta.titleName[ti] : ' ';
-    if (!dispTitle) strncpy(dispTitle, "Xbox Game", 127);
+    if (!dispTitle[0]) strncpy(dispTitle, "Xbox Game", 127);
     _snprintf(tidHex, 16, "%08X", meta.titleId);
     for (int mi = 0; mi < 16; ++mi) _snprintf(midHex + mi * 2, 3, "%02X", meta.mediaId[mi]);
 
@@ -2311,12 +2341,201 @@ static std::string SanitizeFolderName(const char *raw) {
     return out.empty() ? "Xbox_Game" : out;
 }
 
+static bool CopyFileBuffered(const std::string &srcPath, const std::string &dstPath) {
+    size_t sl = dstPath.find_last_of("\\/");
+    if (sl != std::string::npos && sl > 0) ForceCreateDirectoryTree(dstPath.substr(0, sl).c_str());
+    HANDLE hIn = CreateFileA(srcPath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hIn == INVALID_HANDLE_VALUE) return false;
+    HANDLE hOut = CreateFileA(dstPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hOut == INVALID_HANDLE_VALUE) { CloseHandle(hIn); return false; }
+    std::vector<uint8_t> buf(512 * 1024);
+    DWORD rd = 0, wr = 0;
+    bool ok = true;
+    while (ReadFile(hIn, &buf.front(), (DWORD)buf.size(), &rd, NULL) && rd > 0) {
+        if (!WriteFile(hOut, &buf.front(), rd, &wr, NULL) || wr != rd) { ok = false; break; }
+    }
+    CloseHandle(hIn);
+    CloseHandle(hOut);
+    return ok;
+}
+
+static bool CopyDirRecursiveFiltered(const std::string &srcDir, const std::string &dstDir, bool skipSysUpdateAndContent, GodLogCallback logFn, int &fileCount) {
+    ForceCreateDirectoryTree(dstDir.c_str());
+    std::string pat = srcDir + (srcDir.empty() || srcDir[srcDir.size() - 1] == '\\' ? "*" : "\\*");
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return true;
+    bool ok = true;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        std::string sChild = srcDir + (srcDir[srcDir.size() - 1] == '\\' ? "" : "\\") + fd.cFileName;
+        std::string dChild = dstDir + (dstDir[dstDir.size() - 1] == '\\' ? "" : "\\") + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (skipSysUpdateAndContent && _stricmp(fd.cFileName, "$SystemUpdate") == 0) {
+                if (logFn) logFn("  Stripped $SystemUpdate\n");
+                continue;
+            }
+            if (skipSysUpdateAndContent && _stricmp(fd.cFileName, "Content") == 0) {
+                continue; // Handled separately by CleanAndInstallFolderExtras
+            }
+            if (!CopyDirRecursiveFiltered(sChild, dChild, false, logFn, fileCount)) { ok = false; break; }
+        } else {
+            if (!CopyFileBuffered(sChild, dChild)) { ok = false; break; }
+            fileCount++;
+            if (logFn && (fileCount % 50 == 0)) logFn("  Copied %d files...\n", fileCount);
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return ok;
+}
+
+static void CleanAndInstallFolderExtras(const std::string &gameFolder, const std::string &destContentRoot, bool removeEmbeddedAfterInstall, GodLogCallback logFn) {
+    std::string sysUpd = gameFolder + "\\$SystemUpdate";
+    if (GetFileAttributesA(sysUpd.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        DeletePathRecursive(sysUpd.c_str());
+        if (logFn) logFn("  Stripped $SystemUpdate\n");
+    }
+    std::string embContent = gameFolder + "\\Content\\0000000000000000";
+    DWORD attr = GetFileAttributesA(embContent.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (logFn) logFn("  Auto-installing embedded Content\\0000000000000000 -> %s...\n", destContentRoot.c_str());
+        int installedFiles = 0;
+        if (CopyDirRecursiveFiltered(embContent, destContentRoot, false, logFn, installedFiles)) {
+            if (logFn) logFn("  Installed %d embedded Content file(s)!\n", installedFiles);
+            if (removeEmbeddedAfterInstall) {
+                DeletePathRecursive((gameFolder + "\\Content").c_str());
+                if (logFn) logFn("  Cleaned embedded Content folder.\n");
+            }
+        }
+    }
+}
+
+static std::string NegotiateSaveProfileId(const std::string &drv, const uint8_t *hdr) {
+    // 1. Prefer the currently signed-in local offline profile (slot 0..3)
+    for (DWORD u = 0; u < 4; ++u) {
+        XUSER_SIGNIN_INFO sinfo;
+        ZeroMemory(&sinfo, sizeof(sinfo));
+        if (XUserGetSigninInfo(u, XUSER_GET_SIGNIN_INFO_OFFLINE_XUID_ONLY, &sinfo) == ERROR_SUCCESS && sinfo.xuid != 0) {
+            char pHex[24];
+            _snprintf(pHex, sizeof(pHex), "%016I64X", (unsigned __int64)sinfo.xuid);
+            return std::string(pHex);
+        }
+    }
+    // 2. If not signed in, prefer the save's embedded profile if that profile exists on the console
+    std::string embProf;
+    bool hasEmb = false;
+    for (int b = 0; b < 8; ++b) if (hdr[0x371 + b] != 0) { hasEmb = true; break; }
+    if (hasEmb) {
+        char pHex[24];
+        _snprintf(pHex, sizeof(pHex), "%02X%02X%02X%02X%02X%02X%02X%02X",
+            hdr[0x371], hdr[0x372], hdr[0x373], hdr[0x374], hdr[0x375], hdr[0x376], hdr[0x377], hdr[0x378]);
+        embProf = pHex;
+        if (GetFileAttributesA((drv + "Content\\" + embProf).c_str()) != INVALID_FILE_ATTRIBUTES ||
+            GetFileAttributesA((std::string("Hdd1:\\Content\\") + embProf).c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return embProf;
+        }
+    }
+    // 3. Otherwise pick the first E000* profile found on destination drive or Hdd1:
+    const char *scanRoots[2]; scanRoots[0] = drv.c_str(); scanRoots[1] = "Hdd1:\\";
+    for (int r = 0; r < 2; ++r) {
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA((std::string(scanRoots[r]) + "Content\\E000*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && strlen(fd.cFileName) == 16) {
+                    std::string found(fd.cFileName);
+                    FindClose(h);
+                    return found;
+                }
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+    }
+    return hasEmb ? embProf : std::string("0000000000000000");
+}
+
+static bool Hex16ToBytes8(const std::string &hex, uint8_t out[8]) {
+    if (hex.size() != 16) return false;
+    for (int i = 0; i < 8; ++i) {
+        char pair[3] = { hex[i * 2], hex[i * 2 + 1], 0 };
+        out[i] = (uint8_t)strtoul(pair, NULL, 16);
+    }
+    return true;
+}
+
+static int TryInstallStandaloneStfsPackage(const char *sourcePath, const std::string &drv, GodLogCallback logFn) {
+    HANDLE hf = CreateFileA(sourcePath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return -1;
+    uint8_t hdr[0x400] = {0};
+    DWORD rd = 0;
+    BOOL okR = ReadFile(hf, hdr, sizeof(hdr), &rd, NULL);
+    CloseHandle(hf);
+    if (!okR || rd < 0x380) return -1;
+    if (memcmp(hdr, "LIVE", 4) != 0 && memcmp(hdr, "CON ", 4) != 0 && memcmp(hdr, "PIRS", 4) != 0) return -1;
+
+    uint32_t cType = RdBE32(&hdr[0x344]);
+    uint32_t tid = RdBE32(&hdr[0x360]);
+    std::string profile = "0000000000000000";
+    if (cType == 0x00000001U) {
+        profile = NegotiateSaveProfileId(drv, hdr);
+    }
+    const char *fn = strrchr(sourcePath, '\\');
+    std::string fileName = fn ? (fn + 1) : sourcePath;
+    char dstPath[512];
+    _snprintf(dstPath, sizeof(dstPath), "%sContent\\%s\\%08X\\%08X\\%s", drv.c_str(), profile.c_str(), tid, cType, fileName.c_str());
+    if (_stricmp(sourcePath, dstPath) == 0) {
+        if (logFn) logFn("  STFS package already installed at %s\n", dstPath);
+        return 0;
+    }
+    if (logFn) logFn("  Installing STFS package (TID %08X / Type %08X / Profile %s) -> %s...\n", tid, cType, profile.c_str(), dstPath);
+    if (!CopyFileBuffered(sourcePath, dstPath)) {
+        if (logFn) logFn("\x8D" "Error:\x9D" " Failed to copy STFS package to %s\n", dstPath);
+        return 1;
+    }
+    // If this is a Save Game being restored to a different profile, re-bind Profile ID (0x371) & rehash header SHA-1 (0x32C)
+    uint8_t targetProfBytes[8] = {0};
+    if (cType == 0x00000001U && Hex16ToBytes8(profile, targetProfBytes) && memcmp(&hdr[0x371], targetProfBytes, 8) != 0) {
+        FILE *wf = fopen(dstPath, "r+b");
+        if (wf) {
+            uint32_t rawHdrSz = RdBE32(&hdr[0x340]);
+            uint32_t hdrSz = (rawHdrSz >= 0xA000 && rawHdrSz <= 0x20000) ? ((rawHdrSz + 0xFFFU) & ~0xFFFU) : 0xA000U;
+            std::vector<uint8_t> fullHdr(hdrSz, 0);
+            if (fread(&fullHdr.front(), 1, hdrSz, wf) == hdrSz) {
+                memcpy(&fullHdr[0x371], targetProfBytes, 8);
+                uint8_t sha[20] = {0};
+                ComputeSha1(&fullHdr[0x344], hdrSz - 0x344, sha);
+                memcpy(&fullHdr[0x32C], sha, 20);
+                fseek(wf, 0, SEEK_SET);
+                fwrite(&fullHdr.front(), 1, hdrSz, wf);
+                if (logFn) logFn("  Re-bound save Profile ID -> %s & rehashed header SHA-1 (0x32C).\n", profile.c_str());
+            }
+            fclose(wf);
+        }
+    }
+    if (logFn) logFn("  STFS package installed!\n");
+    return 0;
+}
+
 int ConvertUniversal(const char *sourcePath, const char *driveRoot, int outMode, const char *gamesDirName, const char *xgamesDirName, const char *isosDirName, const char *fallbackTitle, GodLogCallback logFn) {
-    DWORD attr = GetFileAttributesA(sourcePath); if (attr == INVALID_FILE_ATTRIBUTES) return 1;
-    bool srcIsDir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    bool srcIsCdrom = (_strnicmp(sourcePath, "Cdrom0:", 7) == 0);
+    DWORD attr = srcIsCdrom ? FILE_ATTRIBUTE_NORMAL : GetFileAttributesA(sourcePath);
+    if (!srcIsCdrom && attr == INVALID_FILE_ATTRIBUTES) return 1;
+    bool srcIsDir = !srcIsCdrom && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
     size_t slen = strlen(sourcePath);
-    bool looksIso = !srcIsDir && ((slen > 4 && _stricmp(sourcePath + slen - 4, ".iso") == 0) || (slen > 8 && _stricmp(sourcePath + slen - 8, ".iso.001") == 0));
-    bool srcIsGod = !srcIsDir && !looksIso;
+    bool looksIso = !srcIsCdrom && !srcIsDir && (
+        (slen > 4 && _stricmp(sourcePath + slen - 4, ".iso") == 0) ||
+        (slen > 5 && _stricmp(sourcePath + slen - 5, ".xiso") == 0) ||
+        (slen > 8 && _stricmp(sourcePath + slen - 8, ".iso.001") == 0) ||
+        (slen > 8 && _stricmp(sourcePath + slen - 8, ".iso.000") == 0) ||
+        (slen > 7 && _stricmp(sourcePath + slen - 7, ".iso.00") == 0)
+    );
+    bool srcIsGod = !srcIsCdrom && !srcIsDir && !looksIso;
+
+    std::string drv = driveRoot; if (!drv.empty() && drv[drv.size() - 1] != '\\') drv += "\\";
+    if (srcIsGod && GetFileAttributesA((std::string(sourcePath) + ".data").c_str()) == INVALID_FILE_ATTRIBUTES) {
+        int stfsRc = TryInstallStandaloneStfsPackage(sourcePath, drv, logFn);
+        if (stfsRc >= 0) return stfsRc;
+    }
 
     DiscStream *disc = NULL;
     if (_strnicmp(sourcePath, "Cdrom0:", 7) == 0) { RawCdromStream *cd = new RawCdromStream(); if (!cd->Open(logFn)) { delete cd; return 1; } disc = cd; srcIsDir = false; }
@@ -2335,7 +2554,6 @@ int ConvertUniversal(const char *sourcePath, const char *driveRoot, int outMode,
     if (execEntry) { if (isXbe) ParseXbeMetadata(disc, execEntry->sector, execEntry->size, meta); else ParseXexMetadata(disc, execEntry->sector, execEntry->size, meta); }
     char uTidHex[16]; _snprintf(uTidHex, sizeof(uTidHex), "%08X", meta.titleId);
     std::vector<char> aBuf(128, 0); char *asciiTitle = &aBuf.front(); for (int i = 0; i < 127 && meta.titleName[i]; ++i) asciiTitle[i] = (char)(meta.titleName[i] & 0xFF); std::string cleanTitle = SanitizeFolderName(asciiTitle[0] ? asciiTitle : fallbackTitle);
-    std::string drv = driveRoot; if (!drv.empty() && drv[drv.size() - 1] != '\\') drv += "\\";
 
     bool hasDeltaPatchXex = false;
     if (!isXbe) {
@@ -2358,20 +2576,45 @@ int ConvertUniversal(const char *sourcePath, const char *driveRoot, int outMode,
     }
     if (effectiveMode == OUT_MODE_GOD) { delete disc; std::string cRoot = drv + "Content\\0000000000000000"; return ConvertToGodStandalone(sourcePath, cRoot.c_str(), fallbackTitle, logFn); }
     if (effectiveMode == OUT_MODE_FOLDER) {
-        if (srcIsDir) { delete disc; if (logFn) logFn("Already an extracted folder (%s)\n", sourcePath); return 0; }
         std::string targetFolder = drv + (isXbe ? xgamesDirName : gamesDirName) + "\\" + cleanTitle;
+        std::string destContentRoot = drv + "Content\\0000000000000000";
+        if (srcIsDir) {
+            delete disc;
+            std::string normSrc = sourcePath;
+            while (normSrc.size() > 3 && normSrc[normSrc.size() - 1] == '\\') normSrc.resize(normSrc.size() - 1);
+            if (_stricmp(normSrc.c_str(), targetFolder.c_str()) == 0) {
+                if (logFn) logFn("=== Cleaning Folder In-Place: %s [%s] ===\n", cleanTitle.c_str(), uTidHex);
+                CleanAndInstallFolderExtras(targetFolder, destContentRoot, true, logFn);
+                if (logFn) logFn("Folder cleanup complete!\n");
+                return 0;
+            }
+            if (logFn) logFn("=== Organizing Folder: %s [%s] ===\nCopying to: %s...\n", cleanTitle.c_str(), uTidHex, targetFolder.c_str());
+            int copiedFiles = 0;
+            bool ok = CopyDirRecursiveFiltered(normSrc, targetFolder, true, logFn, copiedFiles);
+            if (ok) {
+                if (logFn) logFn("  Copied %d game file(s).\n", copiedFiles);
+                CleanAndInstallFolderExtras(normSrc, destContentRoot, false, logFn);
+                if (logFn) logFn("Folder organization complete!\n");
+            }
+            return ok ? 0 : 1;
+        }
         if (logFn) logFn("=== Title: %s [%s] ===\nExtracting to: %s...\n", cleanTitle.c_str(), uTidHex, targetFolder.c_str());
-        bool ok = ExtractXisoTree(disc, rootSector, rootSize, targetFolder, logFn); delete disc; return ok ? 0 : 1;
+        bool ok = ExtractXisoTree(disc, rootSector, rootSize, targetFolder, logFn);
+        delete disc;
+        if (ok) CleanAndInstallFolderExtras(targetFolder, destContentRoot, true, logFn);
+        return ok ? 0 : 1;
     }
-    std::string isoDir = drv + isosDirName; ForceCreateDirectoryTree(isoDir.c_str());
+    std::string isoDir = drv + isosDirName;
+    if (_strnicmp(isosDirName, "omni_", 5) != 0) isoDir += (isXbe ? "\\OG" : "\\360");
+    ForceCreateDirectoryTree(isoDir.c_str());
     uint64_t totalIsoBytes = (srcIsDir || srcIsGod) ? disc->TotalBytes() : ComputeUsedXisoBytes(disc, rootSector, rootSize, disc->TotalBytes());
-    bool splitParts = (_strnicmp(drv.c_str(), "Usb", 3) == 0) && (totalIsoBytes > 4000ULL * 1024ULL * 1024ULL);
+    bool splitParts = (totalIsoBytes > 0xF0000000ULL);
     uint8_t *buf = (uint8_t *)malloc(512 * 1024); if (!buf) { delete disc; return 1; }
     uint64_t off = 0, partWritten = 0; uint32_t partIdx = 1; HANDLE hOut = INVALID_HANDLE_VALUE; DWORD lastTick = GetTickCount();
     while (off < totalIsoBytes) {
-        if (hOut == INVALID_HANDLE_VALUE || (splitParts && partWritten >= 4000ULL * 1024ULL * 1024ULL)) {
+        if (hOut == INVALID_HANDLE_VALUE || (splitParts && partWritten >= 0xF0000000ULL)) {
             if (hOut != INVALID_HANDLE_VALUE) { CloseHandle(hOut); partIdx++; partWritten = 0; }
-            std::vector<char> oBuf(512, 0); char *outP = &oBuf.front(); if (splitParts) _snprintf(outP, 512, "%s\\%s.iso.%03u", isoDir.c_str(), cleanTitle.c_str(), partIdx); else _snprintf(outP, sizeof(outP), "%s\\%s.iso", isoDir.c_str(), cleanTitle.c_str());
+            std::vector<char> oBuf(512, 0); char *outP = &oBuf.front(); if (splitParts) _snprintf(outP, 512, "%s\\%s.iso.%03u", isoDir.c_str(), cleanTitle.c_str(), partIdx); else _snprintf(outP, 512, "%s\\%s.iso", isoDir.c_str(), cleanTitle.c_str());
             hOut = CreateFileA(outP, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL); if (hOut == INVALID_HANDLE_VALUE) { free(buf); delete disc; return 1; }
         }
         size_t chunk = (totalIsoBytes - off) > (512 * 1024) ? (512 * 1024) : (size_t)(totalIsoBytes - off);
@@ -2989,21 +3232,55 @@ static void ScanGodDataMagicStream(GodDiscStream *disc, GameMeta &ioMeta, std::v
     }
 }
 
+static bool ReadGodHeaderFile(const char *hdrPath, std::vector<uint8_t> &liveV, GodLogCallback logFn = NULL);
+
+static void ScanCustomUserIcons(uint32_t tid, std::vector<IconCandidate> &cands) {
+    if (tid == 0) return;
+    char tidHex[16];
+    _snprintf(tidHex, sizeof(tidHex), "%08X", (unsigned int)tid);
+    const char *dirs[] = { "game:\\icons", "Hdd1:\\icons", "Usb0:\\icons", "Usb1:\\icons" };
+    for (int d = 0; d < 4; ++d) {
+        if (GetFileAttributesA(dirs[d]) == INVALID_FILE_ATTRIBUTES) continue;
+        std::string pat = std::string(dirs[d]) + "\\" + tidHex + "*";
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pat.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (fd.nFileSizeHigh != 0 || fd.nFileSizeLow < 16 || fd.nFileSizeLow > 524288) continue;
+            std::string fp = std::string(dirs[d]) + "\\" + fd.cFileName;
+            FILE *f = fopen(fp.c_str(), "rb");
+            if (!f) continue;
+            std::vector<uint8_t> raw(fd.nFileSizeLow, 0);
+            size_t rd = fread(&raw.front(), 1, raw.size(), f);
+            fclose(f);
+            if (rd < 16) continue;
+            std::vector<uint8_t> fitPng;
+            if (ExtractImageFromXbxOrBuffer(&raw.front(), (uint32_t)rd, fitPng) && IsValidPngBytes(fitPng, 65536)) {
+                if (fitPng.size() > 16384) {
+                    std::vector<uint8_t> smallPng;
+                    FitPngTo16KB(&fitPng.front(), (uint32_t)fitPng.size(), smallPng);
+                    if (IsValidPngBytes(smallPng, 16384)) fitPng = smallPng;
+                }
+                TryAddPngCandidate(cands, std::string("Custom Icon [") + fd.cFileName + "]", fitPng);
+                LogPrintf("  [ICON FOUND] Custom Icon %s (%u bytes)\n", fp.c_str(), (unsigned int)fitPng.size());
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+}
+
 int CollectGodIconCandidatesEx(const char *hdrPath, GodIconChoice *outChoices, int maxChoices, int forceSaveScan) {
     if (!hdrPath || !outChoices || maxChoices <= 0) return 0;
-    HANDLE h = CreateFileA(hdrPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    std::vector<uint8_t> liveV(0xB000, 0);
+    std::vector<uint8_t> liveV;
+    if (!ReadGodHeaderFile(hdrPath, liveV, LogPrintf)) return 0;
     uint8_t *live = &liveV.front();
-    DWORD rb = 0;
-    BOOL okRead = ReadFile(h, live, 0xB000, &rb, NULL);
-    CloseHandle(h);
-    if (!okRead || rb != 0xB000) return 0;
 
     std::vector<IconCandidate> cands;
     GodDiscStream *disc = new GodDiscStream();
     uint32_t tid = RdBE32(live + 0x360);
-    LogPrintf("  [ICON SCAN] Header TID=%08X\n", (unsigned int)tid);
+    LogPrintf("  [ICON SCAN] Header TID=%08X (hdrSz=0x%X)\n", (unsigned int)tid, (unsigned int)liveV.size());
+    ScanCustomUserIcons(tid, cands);
     if (disc->Open(hdrPath)) {
         LogPrintf("  [ICON SCAN] GOD data opened (%llu bytes)\n", (unsigned long long)disc->RawTotalBytes());
         std::vector<uint8_t> s32V(2048, 0);
@@ -3038,12 +3315,12 @@ int CollectGodIconCandidatesEx(const char *hdrPath, GodIconChoice *outChoices, i
         std::vector<uint8_t> curPng(live + 0x171A, live + 0x171A + exH1);
         TryAddPngCandidate(cands, "Current Header PNG", curPng);
     }
-    uint32_t exH2 = FindExactPngLength(live + 0x571A, 0xB000 - 0x571A);
+    uint32_t exH2 = FindExactPngLength(live + 0x571A, (uint32_t)(liveV.size() - 0x571A));
     if (exH2 == 0) {
         uint32_t rawH2 = RdBE32(live + 0x5712);
-        if (rawH2 >= 16 && rawH2 <= (0xB000 - 0x571A)) exH2 = rawH2;
+        if (rawH2 >= 16 && rawH2 <= (liveV.size() - 0x571A)) exH2 = rawH2;
     }
-    if (exH2 >= 16 && (size_t)0x571A + exH2 <= 0xB000) {
+    if (exH2 >= 16 && (size_t)0x571A + exH2 <= liveV.size()) {
         std::vector<uint8_t> curPng2(live + 0x571A, live + 0x571A + exH2);
         TryAddPngCandidate(cands, "Current Header PNG #2", curPng2);
     }
@@ -3223,10 +3500,707 @@ int PatchGodStorageIconWithOptions(const char *hdrPath, const char *overrideTitl
         }
         if (logFn) logFn("  Title write: %s\n", titleAscii);
     }
+    if (!isXbe && meta.discNum >= 1 && meta.totalDiscs >= meta.discNum) {
+        if (live[0x366] != meta.discNum || live[0x367] != meta.totalDiscs) {
+            if (logFn) logFn("  Disc info corrected: %u/%u -> %u/%u\n", (unsigned int)live[0x366], (unsigned int)live[0x367], (unsigned int)meta.discNum, (unsigned int)meta.totalDiscs);
+            live[0x366] = meta.discNum;
+            live[0x367] = meta.totalDiscs;
+        }
+    }
     ResolveAndWriteGodIconAndHash(live, liveV.size(), nxeIconChunk, meta, chosenPng, chosenPngLen, true, logFn);
     if (disc) { delete disc; disc = NULL; }
     HANDLE hOut = CreateFileA(hdrPath, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hOut != INVALID_HANDLE_VALUE) { DWORD hw = 0; WriteFile(hOut, live, 0xB000, &hw, NULL); CloseHandle(hOut); }
     if (logFn) logFn("  Patched NXE Storage title & icon cleanly.\n");
+    return 0;
+}
+
+static bool ReadGodHeaderFile(const char *hdrPath, std::vector<uint8_t> &liveV, GodLogCallback logFn) {
+    if (!hdrPath) {
+        if (logFn) logFn("  [HDR ERR] ReadGodHeaderFile: hdrPath is NULL\n");
+        return false;
+    }
+    HANDLE h = CreateFileA(hdrPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (logFn) logFn("  [HDR ERR] CreateFileA(READ) failed on '%s' (err=%lu)\n", hdrPath, (unsigned long)GetLastError());
+        return false;
+    }
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(h, &fsz) || (fsz.QuadPart != 0xB000 && fsz.QuadPart != 0xA000)) {
+        if (logFn) logFn("  [HDR ERR] Unexpected GOD header size on '%s': %llu bytes (expected 0xA000 or 0xB000)\n", hdrPath, (unsigned long long)fsz.QuadPart);
+        CloseHandle(h);
+        return false;
+    }
+    DWORD expectedSz = (DWORD)fsz.QuadPart;
+    liveV.assign(expectedSz, 0);
+    DWORD rb = 0;
+    BOOL ok = ReadFile(h, &liveV.front(), expectedSz, &rb, NULL);
+    DWORD rdErr = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok || rb != expectedSz) {
+        if (logFn) logFn("  [HDR ERR] ReadFile failed on '%s': ok=%d read=%lu expected=%lu (err=%lu)\n", hdrPath, (int)ok, (unsigned long)rb, (unsigned long)expectedSz, (unsigned long)rdErr);
+        return false;
+    }
+    if (memcmp(&liveV.front(), "LIVE", 4) != 0 && memcmp(&liveV.front(), "CON ", 4) != 0 && memcmp(&liveV.front(), "PIRS", 4) != 0) {
+        if (logFn) logFn("  [HDR ERR] Invalid STFS magic on '%s': %02X %02X %02X %02X\n", hdrPath, liveV[0], liveV[1], liveV[2], liveV[3]);
+        return false;
+    }
+    return true;
+}
+
+static bool RehashAndWriteGodHeaderFile(const char *hdrPath, std::vector<uint8_t> &liveV, GodLogCallback logFn = NULL) {
+    if (!hdrPath || (liveV.size() != 0xB000 && liveV.size() != 0xA000)) {
+        if (logFn) logFn("  [HDR ERR] RehashAndWriteGodHeaderFile: invalid path or size=%u\n", (unsigned int)liveV.size());
+        return false;
+    }
+    DWORD hdrSz = (DWORD)liveV.size();
+    uint8_t *live = &liveV.front();
+    uint8_t hdrHash[20];
+    ComputeSha1(live + 0x344, hdrSz - 0x344, hdrHash);
+    memcpy(live + 0x32C, hdrHash, 20);
+    HANDLE hOut = CreateFileA(hdrPath, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hOut == INVALID_HANDLE_VALUE) {
+        if (logFn) logFn("  [HDR ERR] CreateFileA(WRITE) failed on '%s' (err=%lu)\n", hdrPath, (unsigned long)GetLastError());
+        return false;
+    }
+    DWORD hw = 0;
+    BOOL ok = WriteFile(hOut, live, hdrSz, &hw, NULL);
+    DWORD wrErr = ok ? 0 : GetLastError();
+    CloseHandle(hOut);
+    if (!ok || hw != hdrSz) {
+        if (logFn) logFn("  [HDR ERR] WriteFile failed on '%s': ok=%d wrote=%lu expected=%lu (err=%lu)\n", hdrPath, (int)ok, (unsigned long)hw, (unsigned long)hdrSz, (unsigned long)wrErr);
+        return false;
+    }
+    return true;
+}
+
+static std::string BuildHeaderBackupPath(const char *hdrPath, uint32_t tid) {
+    std::string p = hdrPath ? std::string(hdrPath) : std::string();
+    size_t sl = p.find_last_of("\\/");
+    std::string fname = (sl != std::string::npos) ? p.substr(sl + 1) : p;
+    char buf[320] = {0};
+    // FATX max filename is 42 chars: "%08X_" (9) + fname + ".bak" (4) => fname <= 29 fits directly.
+    // For longer GOD filenames (e.g. 32+ char hex), use "%08X_%.20s_%08X.bak" (exact 42 chars, collision-free).
+    if (fname.size() <= 29) {
+        _snprintf(buf, sizeof(buf) - 1, "game:\\header_backups\\%08X_%s.bak", (unsigned int)tid, fname.c_str());
+    } else {
+        uint32_t fnv = 2166136261U;
+        for (size_t i = 0; i < fname.size(); ++i) { fnv ^= (uint8_t)fname[i]; fnv *= 16777619U; }
+        _snprintf(buf, sizeof(buf) - 1, "game:\\header_backups\\%08X_%.20s_%08X.bak", (unsigned int)tid, fname.c_str(), (unsigned int)fnv);
+    }
+    return std::string(buf);
+}
+
+static bool ReadGodExecMetaQuick(const char *hdrPath, GameMeta &outMeta, bool &outIsXbe, std::string &outExecName) {
+    memset(&outMeta, 0, sizeof(outMeta));
+    outIsXbe = false;
+    outExecName.clear();
+    GodDiscStream *disc = new GodDiscStream();
+    if (!disc->Open(hdrPath)) { delete disc; return false; }
+    std::vector<uint8_t> s32V(2048, 0);
+    if (!disc->ReadBytes(32 * SECTOR_SIZE, &s32V.front(), 2048) || memcmp(&s32V.front(), "MICROSOFT*XBOX*MEDIA", 20) != 0) {
+        delete disc;
+        return false;
+    }
+    uint32_t rootSec = Swap32(*(uint32_t *)(&s32V.front() + 20)), rootSz = Swap32(*(uint32_t *)(&s32V.front() + 24));
+    std::vector<XisoDirEntry> ents;
+    ListXisoDirectory(disc, rootSec, rootSz, ents);
+    const XisoDirEntry *ex = NULL;
+    for (size_t i = 0; i < ents.size(); ++i) {
+        if (!ents[i].isDir && _stricmp(ents[i].name.c_str(), "default.xex") == 0) { ex = &ents[i]; outIsXbe = false; outExecName = ents[i].name; break; }
+        if (!ents[i].isDir && _stricmp(ents[i].name.c_str(), "default.xbe") == 0) { ex = &ents[i]; outIsXbe = true; outExecName = ents[i].name; break; }
+    }
+    bool ok = false;
+    if (ex) {
+        ok = outIsXbe ? ParseXbeMetadata(disc, ex->sector, ex->size, outMeta) : ParseXexMetadata(disc, ex->sector, ex->size, outMeta);
+    }
+    delete disc;
+    return ok;
+}
+
+int InspectGodHeader(const char *hdrPath, GodHeaderAuditInfo *outInfo) {
+    if (!hdrPath || !outInfo) return 1;
+    memset(outInfo, 0, sizeof(GodHeaderAuditInfo));
+    std::vector<uint8_t> liveV;
+    if (!ReadGodHeaderFile(hdrPath, liveV)) return 1;
+    const uint8_t *live = &liveV.front();
+
+    memcpy(outInfo->magic, live, 4);
+    outInfo->magic[4] = '\0';
+    outInfo->contentType = RdBE32(live + 0x344);
+    outInfo->mediaId = RdBE32(live + 0x354);
+    outInfo->titleId = RdBE32(live + 0x360);
+    outInfo->discNum = live[0x366];
+    outInfo->totalDiscs = live[0x367];
+    outInfo->icon1Size = RdBE32(live + 0x1712);
+    outInfo->icon2Size = RdBE32(live + 0x5712);
+    outInfo->partCountHeader = RdBE32(live + 0x39D);
+
+    for (int k = 0; k < 63; ++k) {
+        uint16_t c = RdBE16(live + 0x411 + k * 2);
+        if (!c) break;
+        outInfo->displayName[k] = (c >= 32 && c < 127) ? (char)c : '?';
+    }
+    for (int k = 0; k < 63; ++k) {
+        uint16_t c = RdBE16(live + 0x1691 + k * 2);
+        if (!c) break;
+        outInfo->titleName[k] = (c >= 32 && c < 127) ? (char)c : '?';
+    }
+
+    uint8_t calcSha[20];
+    ComputeSha1(live + 0x344, (unsigned int)(liveV.size() - 0x344), calcSha);
+    outInfo->sha1Valid = (memcmp(calcSha, live + 0x32C, 20) == 0) ? 1 : 0;
+
+    bool licOk = (memcmp(live, "LIVE", 4) == 0);
+    for (int b = 0; b < 8 && licOk; ++b) {
+        if (live[0x22C + b] != 0xFF || live[0x23C + b] != 0xFF) licOk = false;
+    }
+    outInfo->licenseUnlocked = licOk ? 1 : 0;
+
+    std::string dataDir = std::string(hdrPath) + ".data";
+    for (unsigned int p = 0; p < 64; ++p) {
+        char pb[512] = {0};
+        _snprintf(pb, sizeof(pb) - 1, "%s\\Data%04u", dataDir.c_str(), p);
+        if (GetFileAttributesA(pb) == INVALID_FILE_ATTRIBUTES) break;
+        outInfo->partCountFound++;
+        if (p == 0) {
+            HANDLE hp = CreateFileA(pb, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hp != INVALID_HANDLE_VALUE) {
+                uint8_t mht[4096];
+                DWORD mrd = 0;
+                if (ReadFile(hp, mht, 4096, &mrd, NULL) && mrd == 4096) {
+                    uint8_t mhtHash[20];
+                    ComputeSha1(mht, 4096, mhtHash);
+                    outInfo->topHashValid = (memcmp(mhtHash, live + 0x37D, 20) == 0) ? 1 : 0;
+                }
+                CloseHandle(hp);
+            }
+        }
+    }
+
+    std::string bakP = BuildHeaderBackupPath(hdrPath, outInfo->titleId);
+    outInfo->hasBackup = (GetFileAttributesA(bakP.c_str()) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+
+    GameMeta em;
+    bool isXbe = false;
+    std::string exName;
+    if (ReadGodExecMetaQuick(hdrPath, em, isXbe, exName)) {
+        outInfo->execFound = 1;
+        outInfo->execIsXbe = isXbe ? 1 : 0;
+        _snprintf(outInfo->execName, sizeof(outInfo->execName) - 1, "%s", exName.c_str());
+        outInfo->execTitleId = em.titleId;
+        outInfo->execMediaId = *(uint32_t *)em.mediaId;
+        outInfo->execDiscNum = em.discNum;
+        outInfo->execTotalDiscs = em.totalDiscs;
+    }
+    return 0;
+}
+
+int PatchGodTitleOnly(const char *hdrPath, const char *newTitle, int applyToSiblingDiscs, GodLogCallback logFn) {
+    if (!hdrPath || !newTitle || !newTitle[0]) return 1;
+    wchar_t normW[128] = {0};
+    ApplyNormalizedTitleToWchar(newTitle, normW, 128);
+    if (normW[0] == 0) return 1;
+
+    std::vector<std::string> targets;
+    targets.push_back(std::string(hdrPath));
+    if (applyToSiblingDiscs) {
+        std::string p(hdrPath);
+        size_t sl = p.find_last_of("\\/");
+        if (sl != std::string::npos) {
+            std::string dir = p.substr(0, sl + 1);
+            WIN32_FIND_DATAA fd;
+            HANDLE hf = FindFirstFileA((dir + "*").c_str(), &fd);
+            if (hf != INVALID_HANDLE_VALUE) {
+                do {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    if (fd.nFileSizeHigh == 0 && fd.nFileSizeLow == 0xB000) {
+                        std::string fp = dir + fd.cFileName;
+                        if (_stricmp(fp.c_str(), hdrPath) != 0) targets.push_back(fp);
+                    }
+                } while (FindNextFileA(hf, &fd));
+                FindClose(hf);
+            }
+        }
+    }
+
+    int patched = 0;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        std::vector<uint8_t> liveV;
+        if (!ReadGodHeaderFile(targets[i].c_str(), liveV)) continue;
+        uint8_t *live = &liveV.front();
+        memset(live + 0x411, 0, 0x900);
+        memset(live + 0x1691, 0, 0x80);
+        for (int k = 0; k < 63 && normW[k]; ++k) {
+            uint16_t ch = (uint16_t)normW[k];
+            if (ch < 0x20 || ch > 0x7E) ch = (uint16_t)' ';
+            live[0x411 + k * 2] = (uint8_t)(ch >> 8); live[0x411 + k * 2 + 1] = (uint8_t)(ch & 0xFF);
+            live[0x1691 + k * 2] = (uint8_t)(ch >> 8); live[0x1691 + k * 2 + 1] = (uint8_t)(ch & 0xFF);
+        }
+        if (RehashAndWriteGodHeaderFile(targets[i].c_str(), liveV)) patched++;
+    }
+    if (logFn) logFn("  Updated title on %d header(s) and rehashed SHA-1 (0x32C).\n", patched);
+    return patched > 0 ? 0 : 1;
+}
+
+int PatchGodIconOnly(const char *hdrPath, const unsigned char *pngBytes, unsigned int pngLen, GodLogCallback logFn) {
+    if (!hdrPath || !pngBytes || pngLen < 16) return 1;
+    std::vector<uint8_t> liveV;
+    if (!ReadGodHeaderFile(hdrPath, liveV)) return 1;
+    std::vector<uint8_t> fitted;
+    FitPngTo16KB(pngBytes, pngLen, fitted);
+    if (!IsValidPngBytes(fitted, 16376)) {
+        if (pngLen <= 16376) fitted.assign(pngBytes, pngBytes + pngLen);
+    }
+    if (!IsValidPngBytes(fitted, 16376)) return 1;
+    uint8_t *live = &liveV.front();
+    uint32_t pLen = (uint32_t)fitted.size();
+    memset(live + 0x1712, 0, 0x5712 - 0x1712);
+    memset(live + 0x5712, 0, 0xB000 - 0x5712);
+    WriteBE32(live + 0x1712, pLen);
+    WriteBE32(live + 0x1716, pLen);
+    WriteBE32(live + 0x5712, pLen);
+    WriteBE32(live + 0x5716, pLen);
+    memcpy(live + 0x171A, &fitted.front(), pLen);
+    memcpy(live + 0x571A, &fitted.front(), pLen);
+    if (!RehashAndWriteGodHeaderFile(hdrPath, liveV)) return 1;
+    if (logFn) logFn("  Patched icon (%u bytes) and rehashed SHA-1 (0x32C).\n", (unsigned int)pLen);
+    return 0;
+}
+
+int PatchGodDiscInfo(const char *hdrPath, int discNum, int totalDiscs, GodLogCallback logFn) {
+    if (!hdrPath) return 1;
+    std::vector<uint8_t> liveV;
+    if (!ReadGodHeaderFile(hdrPath, liveV, logFn)) return 1;
+    int newDisc = discNum, newTotal = totalDiscs;
+    if (newDisc <= 0 || newTotal <= 0) {
+        GameMeta em;
+        bool isXbe = false;
+        std::string exName;
+        if (!ReadGodExecMetaQuick(hdrPath, em, isXbe, exName)) {
+            if (logFn) logFn("  [DISC ERR] Could not read executable metadata from '%s'\n", hdrPath);
+            return 1;
+        }
+        newDisc = em.discNum > 0 ? em.discNum : 1;
+        newTotal = em.totalDiscs >= newDisc ? em.totalDiscs : newDisc;
+    }
+    if (newTotal < newDisc) newTotal = newDisc;
+    uint8_t *live = &liveV.front();
+    unsigned int oldD = live[0x366], oldT = live[0x367];
+    live[0x366] = (uint8_t)newDisc;
+    live[0x367] = (uint8_t)newTotal;
+    if (!RehashAndWriteGodHeaderFile(hdrPath, liveV, logFn)) return 1;
+    if (logFn) logFn("  Disc info updated: %u/%u -> %d/%d (rehashed 0x32C).\n", oldD, oldT, newDisc, newTotal);
+    return 0;
+}
+
+int PatchGodIdsAndType(const char *hdrPath, GodLogCallback logFn) {
+    if (!hdrPath) return 1;
+    std::vector<uint8_t> liveV;
+    if (!ReadGodHeaderFile(hdrPath, liveV, logFn)) return 1;
+    GameMeta em;
+    bool isXbe = false;
+    std::string exName;
+    if (!ReadGodExecMetaQuick(hdrPath, em, isXbe, exName) || em.titleId == 0) {
+        if (logFn) logFn("  [IDS ERR] Could not read valid TitleID from executable in '%s'\n", hdrPath);
+        return 1;
+    }
+    uint8_t *live = &liveV.front();
+    uint32_t newType = isXbe ? 0x00005000U : 0x00007000U;
+    uint32_t mId32 = *(uint32_t *)em.mediaId;
+    uint32_t newMid = isXbe ? 0U : (mId32 ? mId32 : em.titleId);
+    WriteBE32(live + 0x344, newType);
+    WriteBE32(live + 0x354, newMid);
+    WriteBE32(live + 0x360, em.titleId);
+    if (!RehashAndWriteGodHeaderFile(hdrPath, liveV, logFn)) return 1;
+    if (logFn) logFn("  Synced IDs from %s: TID=%08X MID=%08X Type=%08X.\n", exName.c_str(), (unsigned int)em.titleId, (unsigned int)newMid, (unsigned int)newType);
+    return 0;
+}
+
+int RepairGodSha1AndSvodHeader(const char *hdrPath, GodLogCallback logFn) {
+    if (!hdrPath) return 1;
+    std::vector<uint8_t> liveV;
+    if (!ReadGodHeaderFile(hdrPath, liveV, logFn)) return 1;
+    uint8_t *live = &liveV.front();
+    std::string dataDir = std::string(hdrPath) + ".data";
+    uint32_t parts = 0;
+    uint64_t totalContainerBytes = 0;
+    for (uint32_t p = 0; p < 64; ++p) {
+        char pb[512] = {0};
+        _snprintf(pb, sizeof(pb) - 1, "%s\\Data%04u", dataDir.c_str(), p);
+        HANDLE hp = CreateFileA(pb, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hp == INVALID_HANDLE_VALUE) break;
+        LARGE_INTEGER fsz;
+        if (GetFileSizeEx(hp, &fsz) && fsz.QuadPart > 0) totalContainerBytes += (uint64_t)fsz.QuadPart;
+        if (p == 0) {
+            uint8_t mht[4096];
+            DWORD mrd = 0;
+            if (ReadFile(hp, mht, 4096, &mrd, NULL) && mrd == 4096) {
+                uint8_t topHash[20];
+                ComputeSha1(mht, 4096, topHash);
+                memcpy(live + 0x37D, topHash, 20);
+            }
+        }
+        CloseHandle(hp);
+        parts++;
+    }
+    if (parts > 0) {
+        WriteBE32(live + 0x39D, parts);
+        WriteBE64(live + 0x3A1, totalContainerBytes);
+    }
+    if (!RehashAndWriteGodHeaderFile(hdrPath, liveV, logFn)) return 1;
+    if (logFn) logFn("  Repaired SVOD topHash/parts (%u parts, %llu bytes) & header SHA-1 (0x32C).\n", (unsigned int)parts, (unsigned long long)totalContainerBytes);
+    return 0;
+}
+
+int UnlockGodLicenseHeader(const char *hdrPath, GodLogCallback logFn) {
+    if (!hdrPath) return 1;
+    std::vector<uint8_t> liveV;
+    if (!ReadGodHeaderFile(hdrPath, liveV, logFn)) return 1;
+    uint8_t *live = &liveV.front();
+    memcpy(live, "LIVE", 4);
+    memset(live + 0x22C, 0xFF, 8);
+    live[0x237] = 0x01;
+    live[0x23B] = 0x01;
+    memset(live + 0x23C, 0xFF, 8);
+    live[0x247] = 0x01;
+    if (!RehashAndWriteGodHeaderFile(hdrPath, liveV, logFn)) return 1;
+    if (logFn) logFn("  Applied LIVE RGH/JTAG license unlock & rehashed SHA-1 (0x32C).\n");
+    return 0;
+}
+
+int BackupGodHeaderToAppDir(const char *hdrPath, char *outBakPath, unsigned int cap, GodLogCallback logFn) {
+    if (!hdrPath) {
+        if (logFn) logFn("  [BACKUP ERR] hdrPath is NULL\n");
+        return 1;
+    }
+    if (logFn) logFn("  [BACKUP] Source header: %s\n", hdrPath);
+    std::vector<uint8_t> liveV;
+    if (!ReadGodHeaderFile(hdrPath, liveV, logFn)) return 1;
+    DWORD hdrSz = (DWORD)liveV.size();
+    uint32_t tid = RdBE32(&liveV[0x360]);
+    ForceCreateDirectoryTree("game:\\header_backups");
+    std::string bakP = BuildHeaderBackupPath(hdrPath, tid);
+    if (logFn) logFn("  [BACKUP] TID=%08X size=0x%lX -> target '%s'\n", (unsigned int)tid, (unsigned long)hdrSz, bakP.c_str());
+    HANDLE hOut = CreateFileA(bakP.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hOut == INVALID_HANDLE_VALUE) {
+        if (logFn) logFn("  [BACKUP ERR] CreateFileA(CREATE_ALWAYS) failed on '%s' (err=%lu)\n", bakP.c_str(), (unsigned long)GetLastError());
+        return 1;
+    }
+    const char sig[8] = { 'O','M','N','I','B','A','K','1' };
+    DWORD hw1 = 0, hw2 = 0;
+    BOOL ok1 = WriteFile(hOut, sig, 8, &hw1, NULL);
+    DWORD err1 = ok1 ? 0 : GetLastError();
+    BOOL ok2 = ok1 ? WriteFile(hOut, &liveV.front(), hdrSz, &hw2, NULL) : FALSE;
+    DWORD err2 = ok2 ? 0 : GetLastError();
+    CloseHandle(hOut);
+    if (!ok1 || hw1 != 8 || !ok2 || hw2 != hdrSz) {
+        if (logFn) logFn("  [BACKUP ERR] WriteFile failed on '%s': sigOk=%d(%lu,err=%lu) dataOk=%d(%lu/%lu,err=%lu)\n",
+                         bakP.c_str(), (int)ok1, (unsigned long)hw1, (unsigned long)err1, (int)ok2, (unsigned long)hw2, (unsigned long)hdrSz, (unsigned long)err2);
+        return 1;
+    }
+    if (outBakPath && cap > 0) {
+        _snprintf(outBakPath, cap - 1, "%s", bakP.c_str());
+        outBakPath[cap - 1] = '\0';
+    }
+    if (logFn) logFn("  Header backed up (OMNIBAK1, 0x%lX bytes) to %s\n", (unsigned long)hdrSz, bakP.c_str());
+    return 0;
+}
+
+int RestoreGodHeaderFromAppDir(const char *hdrPath, GodLogCallback logFn) {
+    if (!hdrPath) {
+        if (logFn) logFn("  [RESTORE ERR] hdrPath is NULL\n");
+        return 1;
+    }
+    if (logFn) logFn("  [RESTORE] Target header: %s\n", hdrPath);
+    std::vector<uint8_t> curV;
+    if (!ReadGodHeaderFile(hdrPath, curV, logFn)) return 1;
+    uint32_t tid = RdBE32(&curV[0x360]);
+    std::string bakP = BuildHeaderBackupPath(hdrPath, tid);
+    HANDLE hIn = CreateFileA(bakP.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hIn == INVALID_HANDLE_VALUE) {
+        if (logFn) logFn("  [RESTORE ERR] No backup found at '%s' (err=%lu)\n", bakP.c_str(), (unsigned long)GetLastError());
+        return 1;
+    }
+    LARGE_INTEGER bsz;
+    if (!GetFileSizeEx(hIn, &bsz) || (bsz.QuadPart != 0xB008 && bsz.QuadPart != 0xB000 && bsz.QuadPart != 0xA008 && bsz.QuadPart != 0xA000)) {
+        if (logFn) logFn("  [RESTORE ERR] Invalid backup file size on '%s': %llu bytes\n", bakP.c_str(), (unsigned long long)bsz.QuadPart);
+        CloseHandle(hIn);
+        return 1;
+    }
+    bool hasSig = (bsz.QuadPart == 0xB008 || bsz.QuadPart == 0xA008);
+    DWORD hdrSz = (DWORD)(hasSig ? (bsz.QuadPart - 8) : bsz.QuadPart);
+    std::vector<uint8_t> bakV(hdrSz, 0);
+    DWORD rd = 0;
+    if (hasSig) {
+        char sig[8] = {0};
+        if (!ReadFile(hIn, sig, 8, &rd, NULL) || rd != 8 || memcmp(sig, "OMNIBAK1", 8) != 0) {
+            if (logFn) logFn("  [RESTORE ERR] Invalid OMNIBAK1 signature in '%s'\n", bakP.c_str());
+            CloseHandle(hIn);
+            return 1;
+        }
+    }
+    BOOL okR = ReadFile(hIn, &bakV.front(), hdrSz, &rd, NULL);
+    DWORD rdErr = okR ? 0 : GetLastError();
+    CloseHandle(hIn);
+    if (!okR || rd != hdrSz) {
+        if (logFn) logFn("  [RESTORE ERR] ReadFile failed on '%s': read=%lu/%lu (err=%lu)\n", bakP.c_str(), (unsigned long)rd, (unsigned long)hdrSz, (unsigned long)rdErr);
+        return 1;
+    }
+    if (memcmp(&bakV.front(), "LIVE", 4) != 0 && memcmp(&bakV.front(), "CON ", 4) != 0 && memcmp(&bakV.front(), "PIRS", 4) != 0) {
+        if (logFn) logFn("  [RESTORE ERR] Backup '%s' has invalid STFS magic: %02X %02X %02X %02X\n", bakP.c_str(), bakV[0], bakV[1], bakV[2], bakV[3]);
+        return 1;
+    }
+    HANDLE hOut = CreateFileA(hdrPath, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hOut == INVALID_HANDLE_VALUE) {
+        if (logFn) logFn("  [RESTORE ERR] CreateFileA(WRITE) failed on '%s' (err=%lu)\n", hdrPath, (unsigned long)GetLastError());
+        return 1;
+    }
+    DWORD hw = 0;
+    BOOL ok = WriteFile(hOut, &bakV.front(), hdrSz, &hw, NULL);
+    DWORD wrErr = ok ? 0 : GetLastError();
+    CloseHandle(hOut);
+    if (!ok || hw != hdrSz) {
+        if (logFn) logFn("  [RESTORE ERR] WriteFile failed on '%s': wrote=%lu/%lu (err=%lu)\n", hdrPath, (unsigned long)hw, (unsigned long)hdrSz, (unsigned long)wrErr);
+        return 1;
+    }
+    if (logFn) logFn("  Restored 0x%lX-byte header from %s\n", (unsigned long)hdrSz, bakP.c_str());
+    return 0;
+}
+
+int HasGodHeaderBackup(const char *hdrPath) {
+    if (!hdrPath) return 0;
+    std::vector<uint8_t> curV;
+    if (!ReadGodHeaderFile(hdrPath, curV)) return 0;
+    uint32_t tid = RdBE32(&curV[0x360]);
+    std::string bakP = BuildHeaderBackupPath(hdrPath, tid);
+    return (GetFileAttributesA(bakP.c_str()) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+}
+
+int DeleteGodHeaderBackup(const char *hdrPath, GodLogCallback logFn) {
+    if (!hdrPath) return 1;
+    std::vector<uint8_t> curV;
+    if (!ReadGodHeaderFile(hdrPath, curV)) return 1;
+    uint32_t tid = RdBE32(&curV[0x360]);
+    std::string bakP = BuildHeaderBackupPath(hdrPath, tid);
+    if (GetFileAttributesA(bakP.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (logFn) logFn("  No backup found at %s\n", bakP.c_str());
+        return 1;
+    }
+    if (!DeleteFileA(bakP.c_str())) {
+        if (logFn) logFn("  Failed to delete %s\n", bakP.c_str());
+        return 1;
+    }
+    if (logFn) logFn("  Deleted header backup: %s\n", bakP.c_str());
+    return 0;
+}
+
+static DiscStream *OpenGodDiscStreamHelper(const char *hdrPath) {
+    GodDiscStream *gs = new GodDiscStream();
+    if (!gs->Open(hdrPath)) { delete gs; return NULL; }
+    return gs;
+}
+
+int VerifyGodFullIntegrity(const char *hdrPath, GodLogCallback logFn) {
+    if (!hdrPath) return 1;
+    std::vector<uint8_t> hdrV;
+    if (!ReadGodHeaderFile(hdrPath, hdrV)) {
+        if (logFn) logFn("\x8D" "Error:\x9D" " Cannot read GOD header: %s\n", hdrPath);
+        return 1;
+    }
+    uint8_t calcHdrSha[20] = {0};
+    ComputeSha1(&hdrV[0x344], 0xACBC, calcHdrSha);
+    bool hdrShaOk = (memcmp(calcHdrSha, &hdrV[0x32C], 20) == 0);
+    if (logFn) logFn("  Header SHA-1: %s\n", hdrShaOk ? "\x8E" "OK\x9D" : "\x8D" "MISMATCH\x9D");
+
+    uint32_t expectedParts = RdBE32(&hdrV[0x39E]);
+    std::string dataDir = std::string(hdrPath) + ".data";
+    uint32_t foundParts = 0;
+    for (uint32_t pi = 0; pi < 256; ++pi) {
+        char pn[512]; _snprintf(pn, sizeof(pn), "%s\\Data%04u", dataDir.c_str(), pi);
+        if (GetFileAttributesA(pn) == INVALID_FILE_ATTRIBUTES) break;
+        foundParts++;
+    }
+    if (logFn) logFn("  Data Parts: %u found (header expects %u)\n", foundParts, expectedParts);
+    if (foundParts == 0) {
+        if (logFn) logFn("\x8D" "FAIL:\x9D" " No Data0000.. files found in %s\n", dataDir.c_str());
+        return 1;
+    }
+
+    int errors = hdrShaOk ? 0 : 1;
+    if (expectedParts > 0 && foundParts != expectedParts) errors++;
+
+    std::vector<uint8_t> mht(BLOCK_SIZE, 0), sht(BLOCK_SIZE, 0);
+    for (uint32_t pi = 0; pi < foundParts; ++pi) {
+        char pn[512]; _snprintf(pn, sizeof(pn), "%s\\Data%04u", dataDir.c_str(), pi);
+        HANDLE hf = CreateFileA(pn, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf == INVALID_HANDLE_VALUE) { errors++; continue; }
+        LARGE_INTEGER fsz; GetFileSizeEx(hf, &fsz);
+        DWORD rd = 0;
+        if (fsz.QuadPart < (LONGLONG)BLOCK_SIZE || !ReadFile(hf, &mht.front(), BLOCK_SIZE, &rd, NULL) || rd != BLOCK_SIZE) {
+            CloseHandle(hf);
+            if (logFn) logFn("  \x8D" "FAIL:\x9D" " Data%04u unreadable/truncated\n", pi);
+            errors++;
+            continue;
+        }
+        if (pi == 0) {
+            uint8_t calcTop[20] = {0};
+            ComputeSha1(&mht.front(), BLOCK_SIZE, calcTop);
+            bool topOk = (memcmp(calcTop, &hdrV[0x37D], 20) == 0);
+            if (logFn) logFn("  Data0000 Root Hash: %s\n", topOk ? "\x8E" "OK\x9D" : "\x8D" "MISMATCH\x9D");
+            if (!topOk) errors++;
+        }
+        uint64_t totalBlks = (uint64_t)fsz.QuadPart / BLOCK_SIZE;
+        uint32_t subTablesChecked = 0, subTableFails = 0;
+        // Layout inside each Data00xx part: MHT at block 0, then groups of (1 SHT + up to 204 data blocks)
+        uint64_t blk = 1;
+        uint32_t mhtIdx = 0;
+        while (blk < totalBlks && mhtIdx < 204) {
+            LARGE_INTEGER seekPos; seekPos.QuadPart = (LONGLONG)(blk * BLOCK_SIZE);
+            if (!SetFilePointerEx(hf, seekPos, NULL, FILE_BEGIN) || !ReadFile(hf, &sht.front(), BLOCK_SIZE, &rd, NULL) || rd != BLOCK_SIZE) {
+                subTableFails++;
+                break;
+            }
+            uint8_t calcSht[20] = {0};
+            ComputeSha1(&sht.front(), BLOCK_SIZE, calcSht);
+            if (memcmp(calcSht, &mht[mhtIdx * 20], 20) != 0) subTableFails++;
+            subTablesChecked++;
+            mhtIdx++;
+            blk += 205ULL; // 1 SHT + 204 data blocks
+        }
+        CloseHandle(hf);
+        if (subTableFails > 0) {
+            errors += (int)subTableFails;
+            if (logFn) logFn("  Data%04u: \x8D" "%u/%u hash tables FAILED\x9D" "\n", pi, subTableFails, subTablesChecked);
+        } else if (logFn && (pi == 0 || pi + 1 == foundParts || (pi % 8 == 0))) {
+            logFn("  Verified Data%04u (%u hash tables OK)...\n", pi, subTablesChecked);
+        }
+    }
+
+    if (logFn) {
+        if (errors == 0) logFn("\x8E" "INTEGRITY CHECK PASSED: All %u parts & hash tables verified!\x9D" "\n", foundParts);
+        else logFn("\x8D" "INTEGRITY CHECK FOUND %d ISSUE(S)!\x9D" "\n", errors);
+    }
+    return errors == 0 ? 0 : 1;
+}
+
+class SingleExecFileStream : public DiscStream {
+    HANDLE hf;
+    uint64_t fsz;
+public:
+    SingleExecFileStream() : hf(INVALID_HANDLE_VALUE), fsz(0) {}
+    ~SingleExecFileStream() { if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf); }
+    bool Open(const char *path) {
+        hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER li;
+        if (!GetFileSizeEx(hf, &li) || li.QuadPart <= 0) { CloseHandle(hf); hf = INVALID_HANDLE_VALUE; return false; }
+        fsz = (uint64_t)li.QuadPart;
+        return true;
+    }
+    uint64_t TotalBytes() const { return fsz; }
+    bool ReadBytes(uint64_t offset, void *buf, size_t len) {
+        if (hf == INVALID_HANDLE_VALUE || offset >= fsz) return false;
+        LARGE_INTEGER li; li.QuadPart = (LONGLONG)offset;
+        if (!SetFilePointerEx(hf, li, NULL, FILE_BEGIN)) return false;
+        DWORD rd = 0;
+        return ReadFile(hf, buf, (DWORD)len, &rd, NULL) && rd == (DWORD)len;
+    }
+};
+
+bool ExtractFolderGameTitle(const char *folderPath, char *outTitle, unsigned int outCap, int *outIsXbe) {
+    if (!folderPath || !outTitle || outCap < 2) return false;
+    outTitle[0] = '\0';
+    if (outIsXbe) *outIsXbe = 0;
+
+    std::string base(folderPath);
+    while (!base.empty() && base[base.size() - 1] == '\\') base.resize(base.size() - 1);
+    std::string xexPath = base + "\\default.xex";
+    std::string xbePath = base + "\\default.xbe";
+    bool isXbe = false;
+    std::string execPath;
+    if (GetFileAttributesA(xexPath.c_str()) != INVALID_FILE_ATTRIBUTES) { execPath = xexPath; isXbe = false; }
+    else if (GetFileAttributesA(xbePath.c_str()) != INVALID_FILE_ATTRIBUTES) { execPath = xbePath; isXbe = true; }
+    else return false;
+
+    if (outIsXbe) *outIsXbe = isXbe ? 1 : 0;
+    SingleExecFileStream fs;
+    if (!fs.Open(execPath.c_str())) return false;
+
+    GameMeta meta; memset(&meta, 0, sizeof(meta));
+    uint32_t execSz = (fs.TotalBytes() > 0x7FFFFFFFULL) ? 0x7FFFFFFFU : (uint32_t)fs.TotalBytes();
+    if (isXbe) ParseXbeMetadata(&fs, 0, execSz, meta);
+    else ParseXexMetadata(&fs, 0, execSz, meta);
+
+    unsigned int o = 0;
+    for (int i = 0; i < 127 && meta.titleName[i] && o + 1 < outCap; ++i) {
+        wchar_t wc = meta.titleName[i];
+        outTitle[o++] = (wc >= 32 && wc < 127) ? (char)wc : ' ';
+    }
+    outTitle[o] = '\0';
+    while (o > 0 && outTitle[o - 1] == ' ') outTitle[--o] = '\0';
+    if (!outTitle[0]) {
+        const char *nm = strrchr(base.c_str(), '\\');
+        strncpy(outTitle, nm ? (nm + 1) : base.c_str(), outCap - 1);
+        outTitle[outCap - 1] = '\0';
+    }
+    return true;
+}
+
+int DetectSourceCategory(const char *sourcePath) {
+    if (!sourcePath || !*sourcePath) return 0;
+    if (_strnicmp(sourcePath, "Cdrom0:", 7) == 0) return 0;
+    DWORD attr = GetFileAttributesA(sourcePath);
+    if (attr == INVALID_FILE_ATTRIBUTES) return 0;
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+        std::string base(sourcePath);
+        while (!base.empty() && base[base.size() - 1] == '\\') base.resize(base.size() - 1);
+        if (GetFileAttributesA((base + "\\default.xbe").c_str()) != INVALID_FILE_ATTRIBUTES) return 1;
+        return 0;
+    }
+    size_t slen = strlen(sourcePath);
+    bool looksIso = (slen > 4 && _stricmp(sourcePath + slen - 4, ".iso") == 0) ||
+                    (slen > 5 && _stricmp(sourcePath + slen - 5, ".xiso") == 0) ||
+                    (slen > 8 && _stricmp(sourcePath + slen - 8, ".iso.001") == 0) ||
+                    (slen > 8 && _stricmp(sourcePath + slen - 8, ".iso.000") == 0) ||
+                    (slen > 7 && _stricmp(sourcePath + slen - 7, ".iso.00") == 0);
+    if (looksIso) {
+        SplitIsoStream iso;
+        if (iso.Open(sourcePath)) {
+            uint8_t s32[2048];
+            if (iso.ReadBytes(32 * SECTOR_SIZE, s32, 2048) && memcmp(s32, "MICROSOFT*XBOX*MEDIA", 20) == 0) {
+                uint32_t rootSec = Swap32(*(uint32_t *)(s32 + 20)), rootSz = Swap32(*(uint32_t *)(s32 + 24));
+                std::vector<XisoDirEntry> ents;
+                ListXisoDirectory(&iso, rootSec, rootSz, ents);
+                for (size_t i = 0; i < ents.size(); ++i) {
+                    if (!ents[i].isDir && _stricmp(ents[i].name.c_str(), "default.xbe") == 0) return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    FILE *f = fopen(sourcePath, "rb");
+    if (f) {
+        uint8_t hdr[0x370];
+        size_t rd = fread(hdr, 1, sizeof(hdr), f);
+        fclose(f);
+        if (rd >= 0x368 && (memcmp(hdr, "CON ", 4) == 0 || memcmp(hdr, "LIVE", 4) == 0 || memcmp(hdr, "PIRS", 4) == 0)) {
+            uint32_t ctype = RdBE32(hdr + 0x344);
+            uint32_t tid   = RdBE32(hdr + 0x360);
+            if (ctype == 0x00005000U) return 1;
+            if (ctype == 0x00007000U) return 0;
+            if (ctype == 0x00000002U || ctype == 0x000D0000U || ctype == 0x000B0000U) return 2;
+            if (ctype == 0x00000001U) {
+                char tidHex[16]; _snprintf(tidHex, sizeof(tidHex), "%08X", tid);
+                const char *drives[] = { "Hdd1:\\", "Usb0:\\", "Usb1:\\" };
+                for (int d = 0; d < 3; ++d) {
+                    if (GetFileAttributesA((std::string(drives[d]) + "Content\\0000000000000000\\" + tidHex + "\\00005000").c_str()) != INVALID_FILE_ATTRIBUTES) return 4;
+                    if (GetFileAttributesA((std::string(drives[d]) + "Content\\0000000000000000\\" + tidHex + "\\00007000").c_str()) != INVALID_FILE_ATTRIBUTES) return 3;
+                }
+                uint32_t lo = tid & 0xFFFFU;
+                return (tid != 0 && (tid >> 16) != 0xFFFEU && lo > 0 && lo < 0x07D0U) ? 4 : 3;
+            }
+        }
+    }
     return 0;
 }

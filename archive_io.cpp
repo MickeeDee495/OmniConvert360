@@ -111,21 +111,87 @@ static void CollectFilesRec(const std::string &root, const std::string &rel, std
     FindClose(h);
 }
 
+static std::string SanitizeRelPath(const std::string &raw) {
+    std::string out;
+    size_t i = 0;
+    while (i < raw.size()) {
+        while (i < raw.size() && (raw[i] == '/' || raw[i] == '\\')) i++;
+        size_t start = i;
+        while (i < raw.size() && raw[i] != '/' && raw[i] != '\\') i++;
+        if (i > start) {
+            std::string seg = raw.substr(start, i - start);
+            if (seg == "." || seg == "..") continue;
+            if (!out.empty()) out += "\\";
+            out += seg;
+        }
+    }
+    return out;
+}
+
+static void EnsureParentDir(const std::string &fullPath) {
+    size_t pos = fullPath.find_last_of("\\/");
+    if (pos != std::string::npos && pos > 0) {
+        EnsureDirTree(fullPath.substr(0, pos));
+    }
+}
+
 bool CreateMultipartZipFromPath(const char *sourcePath, const char *destDir, const char *baseName, ArcLogFn logFn) {
     EnsureDirTree(destDir);
     std::string prefix = std::string(destDir) + "\\" + baseName;
     std::vector<std::pair<std::string, std::string> > files;
     DWORD attr = GetFileAttributesA(sourcePath);
     if (attr == INVALID_FILE_ATTRIBUTES) return false;
-    if (attr & FILE_ATTRIBUTE_DIRECTORY) CollectFilesRec(sourcePath, "", files);
-    else { const char *nm = strrchr(sourcePath, '\\'); files.push_back(std::make_pair(std::string(sourcePath), std::string(nm ? nm + 1 : sourcePath))); }
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+        CollectFilesRec(sourcePath, "", files);
+    } else {
+        std::string sp(sourcePath);
+        const char *nm = strrchr(sourcePath, '\\');
+        std::string fnOnly = nm ? (nm + 1) : sourcePath;
+        // Preserve full Content/<ProfileID>/<TitleID>/<ContentType>/... tree inside ZIP for Saves, DLC, XBLA, TU & GOD
+        std::string relEntry = fnOnly;
+        size_t cPos = std::string::npos;
+        for (size_t k = 0; k + 9 <= sp.size(); ++k) {
+            if (_strnicmp(sp.c_str() + k, "\\Content\\", 9) == 0) { cPos = k + 1; break; }
+        }
+        if (cPos != std::string::npos) {
+            relEntry = sp.substr(cPos);
+            for (size_t k = 0; k < relEntry.size(); ++k) if (relEntry[k] == '\\') relEntry[k] = '/';
+            // Strip profile ID (Content/E000.../) to generic Content/PROFILEID/ for portable save ZIPs
+            if (relEntry.size() > 25 && _strnicmp(relEntry.c_str(), "Content/E000", 12) == 0 && relEntry[24] == '/') {
+                relEntry = std::string("Content/PROFILEID") + relEntry.substr(24);
+            }
+        }
+        // If source is a GOD header with a sibling <header>.data directory, bundle both together!
+        std::string godDataDir = sp + ".data";
+        DWORD dataAttr = GetFileAttributesA(godDataDir.c_str());
+        if (dataAttr != INVALID_FILE_ATTRIBUTES && (dataAttr & FILE_ATTRIBUTE_DIRECTORY)) {
+            files.push_back(std::make_pair(sp, relEntry));
+            CollectFilesRec(godDataDir, relEntry + ".data", files);
+        } else if (sp.size() > 4 && _stricmp(sp.c_str() + sp.size() - 4, ".001") == 0) {
+            // If source is a split .001 file (e.g. .iso.001), bundle the entire .001..999 series
+            std::string base = sp.substr(0, sp.size() - 3);
+            std::string relBase = fnOnly.substr(0, fnOnly.size() - 3);
+            for (int pi = 1; pi <= 999; ++pi) {
+                std::vector<char> partPath(512, 0), relPath(256, 0);
+                _snprintf(&partPath.front(), 512, "%s%03d", base.c_str(), pi);
+                _snprintf(&relPath.front(), 256, "%s%03d", relBase.c_str(), pi);
+                if (GetFileAttributesA(&partPath.front()) == INVALID_FILE_ATTRIBUTES) break;
+                files.push_back(std::make_pair(std::string(&partPath.front()), std::string(&relPath.front())));
+            }
+        } else {
+            files.push_back(std::make_pair(sp, relEntry));
+        }
+    }
     if (files.empty()) return false;
 
     SplitZipWriter zw(prefix); std::vector<ZipCdEntry> cd; std::vector<uint8_t> ioBuf(262144);
     DWORD lastTick = GetTickCount();
     for (size_t i = 0; i < files.size(); ++i) {
         FILE *in = fopen(files[i].first.c_str(), "rb");
-        if (!in) continue;
+        if (!in) {
+            if (logFn) logFn("\x8D" "ZIP Error: Cannot open %s\x9D" "\n", files[i].first.c_str());
+            return false;
+        }
         _fseeki64(in, 0, SEEK_END); uint64_t fsz = (uint64_t)_ftelli64(in); _fseeki64(in, 0, SEEK_SET);
         uint32_t crc = 0; uint64_t hashed = 0;
         while (hashed < fsz) { size_t r = fread(&ioBuf.front(), 1, ioBuf.size(), in); if (r == 0) break; crc = UpdateCrc32(crc, &ioBuf.front(), r); hashed += r; }
@@ -195,8 +261,8 @@ bool IsSupportedArchiveFile(const char *fn) {
 class MultiVolStream {
 public:
     struct Vol { FILE *fp; uint64_t start, len; };
-    std::vector<Vol> vols; uint64_t total, pos;
-    MultiVolStream() : total(0), pos(0) {}
+    std::vector<Vol> vols; uint64_t total, pos; bool isRawSplit;
+    MultiVolStream() : total(0), pos(0), isRawSplit(false) {}
     ~MultiVolStream() { for (size_t i = 0; i < vols.size(); ++i) if (vols[i].fp) fclose(vols[i].fp); }
     void AddFile(const std::string &path) {
         FILE *f = fopen(path.c_str(), "rb"); if (!f) return;
@@ -205,12 +271,11 @@ public:
     }
     bool OpenSeries(const std::string &firstPath) {
         size_t len = firstPath.size(); std::string pfx; int dig = 0, st = 0;
+        isRawSplit = false;
         if (HasPartRarSuffix(firstPath, pfx, dig, st)) {
-            for (int i = 1; i <= 999; ++i) {
+            for (int i = 1; i <= 9999; ++i) {
                 std::vector<char> p(512, 0);
-                if (dig == 3) _snprintf(&p.front(), 512, "%s%03d.rar", pfx.c_str(), i);
-                else if (dig == 2) _snprintf(&p.front(), 512, "%s%02d.rar", pfx.c_str(), i);
-                else _snprintf(&p.front(), 512, "%s%d.rar", pfx.c_str(), i);
+                _snprintf(&p.front(), 512, "%s%0*d.rar", pfx.c_str(), dig, i);
                 if (GetFileAttributesA(&p.front()) == INVALID_FILE_ATTRIBUTES) break;
                 AddFile(&p.front());
             }
@@ -222,7 +287,17 @@ public:
                 AddFile(&p.front());
             }
             AddFile(base + ".zip");
+        } else if (len > 4 && _stricmp(firstPath.c_str() + len - 4, ".zip") == 0 &&
+                   GetFileAttributesA((firstPath.substr(0, len - 4) + ".z01").c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::string base = firstPath.substr(0, len - 4);
+            for (int i = 1; i <= 99; ++i) {
+                std::vector<char> p(512, 0); _snprintf(&p.front(), 512, "%s.z%02d", base.c_str(), i);
+                if (GetFileAttributesA(&p.front()) == INVALID_FILE_ATTRIBUTES) break;
+                AddFile(&p.front());
+            }
+            AddFile(firstPath);
         } else if (len > 4 && _stricmp(firstPath.c_str() + len - 4, ".001") == 0) {
+            isRawSplit = true;
             std::string base = firstPath.substr(0, len - 3);
             for (int i = 1; i <= 999; ++i) {
                 std::vector<char> p(512, 0); _snprintf(&p.front(), 512, "%s%03d", base.c_str(), i);
@@ -266,7 +341,7 @@ static SRes LzmaSeek(const ISeekInStream *p, Int64 *pos, ESzSeek origin) {
 }
 
 static bool WriteSplitOutput(const std::string &fullDst, const uint8_t *data, uint64_t sz) {
-    std::string dir = fullDst.substr(0, fullDst.find_last_of("\\/")); EnsureDirTree(dir);
+    EnsureParentDir(fullDst);
     if (sz <= FATX_SPLIT_LIMIT) { FILE *f = fopen(fullDst.c_str(), "wb"); if (!f) return false; size_t w = fwrite(data, 1, (size_t)sz, f); fclose(f); return w == (size_t)sz; }
     uint64_t off = 0; int part = 1;
     while (off < sz) {
@@ -276,6 +351,107 @@ static bool WriteSplitOutput(const std::string &fullDst, const uint8_t *data, ui
         off += chunk;
     }
     return true;
+}
+
+struct ZipExtractItem {
+    std::string rel;
+    uint16_t method;
+    uint64_t compSz;
+    uint64_t uncompSz;
+    uint64_t localOff;
+    bool isDir;
+};
+
+static bool ParseZipCentralDirectory(MultiVolStream &mv, std::vector<ZipExtractItem> &items) {
+    items.clear();
+    if (mv.total < 22) return false;
+    uint64_t scanLen = std::min<uint64_t>(mv.total, 65557ULL);
+    uint64_t scanStart = mv.total - scanLen;
+    std::vector<uint8_t> tail((size_t)scanLen, 0);
+    if (mv.ReadAt(scanStart, &tail.front(), (size_t)scanLen) != (size_t)scanLen) return false;
+
+    int eocdPos = -1;
+    for (int i = (int)scanLen - 22; i >= 0; --i) {
+        if (GetLE32(&tail[i]) == 0x06054B50U) { eocdPos = i; break; }
+    }
+    if (eocdPos < 0) return false;
+
+    uint64_t cdEntries = GetLE16(&tail[eocdPos + 10]);
+    uint64_t cdSize = GetLE32(&tail[eocdPos + 12]);
+    uint64_t cdOff = GetLE32(&tail[eocdPos + 16]);
+    uint32_t cdDisk = GetLE16(&tail[eocdPos + 6]);
+    uint64_t eocdGlobalOff = scanStart + (uint64_t)eocdPos;
+
+    // Check for ZIP64 End of Central Directory Locator right before EOCD
+    if (eocdGlobalOff >= 20) {
+        std::vector<uint8_t> loc(20, 0);
+        if (mv.ReadAt(eocdGlobalOff - 20, &loc.front(), 20) == 20 && GetLE32(&loc.front()) == 0x07064B50U) {
+            uint64_t z64Off = GetLE64(&loc.front() + 8);
+            uint32_t z64Disk = GetLE32(&loc.front() + 4);
+            if (z64Disk < mv.vols.size() && z64Off < mv.vols[z64Disk].len)
+                z64Off = mv.vols[z64Disk].start + z64Off;
+            std::vector<uint8_t> z64(56, 0);
+            if (z64Off + 56 <= mv.total && mv.ReadAt(z64Off, &z64.front(), 56) == 56 && GetLE32(&z64.front()) == 0x06064B50U) {
+                cdEntries = GetLE64(&z64.front() + 32);
+                cdSize = GetLE64(&z64.front() + 40);
+                cdOff = GetLE64(&z64.front() + 48);
+                cdDisk = GetLE32(&z64.front() + 20);
+            }
+        }
+    }
+
+    if (cdDisk < mv.vols.size() && cdOff < mv.vols[cdDisk].len && mv.vols.size() > 1 && !mv.isRawSplit) {
+        cdOff = mv.vols[cdDisk].start + cdOff;
+    }
+    if (cdOff + cdSize > mv.total || cdEntries == 0 || cdEntries > 200000ULL) return false;
+
+    uint64_t p = cdOff;
+    for (uint64_t idx = 0; idx < cdEntries && p + 46 <= cdOff + cdSize; ++idx) {
+        std::vector<uint8_t> ch(46, 0);
+        if (mv.ReadAt(p, &ch.front(), 46) != 46 || GetLE32(&ch.front()) != 0x02014B50U) break;
+        uint16_t method = GetLE16(&ch.front() + 10);
+        uint64_t compSz = GetLE32(&ch.front() + 20);
+        uint64_t uncompSz = GetLE32(&ch.front() + 24);
+        uint16_t nlen = GetLE16(&ch.front() + 28);
+        uint16_t xlen = GetLE16(&ch.front() + 30);
+        uint16_t clen = GetLE16(&ch.front() + 32);
+        uint32_t diskStart = GetLE16(&ch.front() + 34);
+        uint64_t localOff = GetLE32(&ch.front() + 42);
+
+        std::vector<char> nm(nlen + 1, 0);
+        if (nlen > 0) mv.ReadAt(p + 46, &nm.front(), nlen);
+        if (xlen > 0) {
+            std::vector<uint8_t> ex(xlen, 0);
+            mv.ReadAt(p + 46 + nlen, &ex.front(), xlen);
+            for (size_t ep = 0; ep + 4 <= xlen; ) {
+                uint16_t hid = GetLE16(&ex.front() + ep), hsz = GetLE16(&ex.front() + ep + 2);
+                if (hid == 0x0001 && ep + 4 + hsz <= xlen) {
+                    size_t z = ep + 4;
+                    if (uncompSz == 0xFFFFFFFFULL && z + 8 <= ep + 4 + hsz) { uncompSz = GetLE64(&ex.front() + z); z += 8; }
+                    if (compSz == 0xFFFFFFFFULL && z + 8 <= ep + 4 + hsz) { compSz = GetLE64(&ex.front() + z); z += 8; }
+                    if (localOff == 0xFFFFFFFFULL && z + 8 <= ep + 4 + hsz) { localOff = GetLE64(&ex.front() + z); z += 8; }
+                    if (diskStart == 0xFFFFU && z + 4 <= ep + 4 + hsz) { diskStart = GetLE32(&ex.front() + z); }
+                }
+                ep += 4 + hsz;
+            }
+        }
+        p += 46 + nlen + xlen + clen;
+
+        if (diskStart < mv.vols.size() && mv.vols.size() > 1 && !mv.isRawSplit) {
+            localOff = mv.vols[diskStart].start + localOff;
+        }
+        std::string rawName(&nm.front());
+        bool isDir = (!rawName.empty() && (rawName[rawName.size() - 1] == '/' || rawName[rawName.size() - 1] == '\\'));
+        ZipExtractItem it;
+        it.rel = SanitizeRelPath(rawName);
+        it.method = method;
+        it.compSz = compSz;
+        it.uncompSz = uncompSz;
+        it.localOff = localOff;
+        it.isDir = isDir;
+        if (!it.rel.empty()) items.push_back(it);
+    }
+    return !items.empty();
 }
 
 bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn logFn) {
@@ -290,6 +466,7 @@ bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn 
         LzmaVolAdapter ad; ad.vt.Read = LzmaRead; ad.vt.Seek = LzmaSeek; ad.mv = &mv;
         CLookToRead2 look; LookToRead2_CreateVTable(&look, False);
         look.realStream = &ad.vt; look.bufSize = 262144; look.buf = (Byte *)malloc(look.bufSize);
+        if (!look.buf) return false;
         LookToRead2_INIT(&look);
         CSzArEx db; SzArEx_Init(&db);
         ISzAlloc allocImp = { SzAlloc, SzFree }, allocTemp = { SzAllocTemp, SzFreeTemp };
@@ -298,7 +475,9 @@ bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn 
         for (UInt32 i = 0; i < db.NumFiles; ++i) {
             size_t len = SzArEx_GetFileNameUtf16(&db, i, NULL);
             std::vector<UInt16> wname(len + 1, 0); SzArEx_GetFileNameUtf16(&db, i, &wname.front());
-            std::string rel; for (size_t k = 0; k < len && wname[k]; ++k) rel += (wname[k] == '/' ? '\\' : (char)(wname[k] & 0xFF));
+            std::string rawRel; for (size_t k = 0; k < len && wname[k]; ++k) rawRel += (wname[k] == '/' ? '\\' : (char)(wname[k] & 0xFF));
+            std::string rel = SanitizeRelPath(rawRel);
+            if (rel.empty()) continue;
             std::string dst = std::string(destDir) + "\\" + rel;
             if (SzArEx_IsDir(&db, i)) { EnsureDirTree(dst); continue; }
             if (logFn) logFn("7z Extracting [%u/%u]: %s\n", i + 1, db.NumFiles, rel.c_str());
@@ -310,9 +489,84 @@ bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn 
         IAlloc_Free(&allocImp, outBuf); SzArEx_Free(&db, &allocImp); free(look.buf); return true;
     }
 
-        // 2. Multi-part or single ZIP (Store method 0 & Deflate method 8 via miniz)
-    if (memcmp(&sig.front(), "PK\x03\x04", 4) == 0) {
-        uint64_t cur = 0; int count = 0;
+    // 2. Multi-part (.zip.001, spanned .z01/.zip) or single ZIP (Store method 0 & Deflate method 8 via miniz)
+    bool isZipSig = (memcmp(&sig.front(), "PK\x03\x04", 4) == 0 || memcmp(&sig.front(), "PK\x07\x08", 4) == 0);
+    if (isZipSig) {
+        std::vector<ZipExtractItem> cdItems;
+        bool useCd = ParseZipCentralDirectory(mv, cdItems);
+        int count = 0;
+        std::vector<uint8_t> inBuf(262144), outBuf(262144);
+
+        if (useCd) {
+            for (size_t i = 0; i < cdItems.size(); ++i) {
+                const ZipExtractItem &it = cdItems[i];
+                std::string dst = std::string(destDir) + "\\" + it.rel;
+                if (it.isDir) { EnsureDirTree(dst); continue; }
+                if (it.method != 0 && it.method != 8) { if (logFn) logFn("\x8D" "ZIP Error: Unsupported method %u\x9D" "\n", it.method); return false; }
+                if (it.localOff + 30 > mv.total) return false;
+                std::vector<uint8_t> lh(30, 0);
+                if (mv.ReadAt(it.localOff, &lh.front(), 30) != 30 || GetLE32(&lh.front()) != 0x04034B50U) return false;
+                uint16_t nlen = GetLE16(&lh.front() + 26), xlen = GetLE16(&lh.front() + 28);
+                uint64_t cur = it.localOff + 30ULL + (uint64_t)nlen + (uint64_t)xlen;
+                uint64_t finalSz = (it.uncompSz > 0) ? it.uncompSz : it.compSz;
+                if (logFn) logFn("ZIP Extracting #%d (%s): %s (%.1f MB)\n", ++count, it.method == 8 ? "Deflate" : "Store", it.rel.c_str(), finalSz / (1024.0 * 1024.0));
+                EnsureParentDir(dst);
+                if (it.compSz == 0 && it.uncompSz == 0) {
+                    FILE *ef = fopen(dst.c_str(), "wb"); if (!ef) return false; fclose(ef); continue;
+                }
+                uint64_t rem = it.compSz, outPartBytes = 0; int splitIdx = 1; FILE *outFp = NULL;
+                mz_stream zst; memset(&zst, 0, sizeof(zst));
+                if (it.method == 8 && mz_inflateInit2(&zst, -MZ_DEFAULT_WINDOW_BITS) != MZ_OK) return false;
+                while (rem > 0) {
+                    size_t chunk = (size_t)std::min<uint64_t>(rem, inBuf.size());
+                    size_t r = mv.ReadAt(cur, &inBuf.front(), chunk);
+                    if (r == 0) { if (outFp) fclose(outFp); if (it.method == 8) mz_inflateEnd(&zst); return false; }
+                    cur += r; rem -= r;
+                    if (it.method == 0) {
+                        size_t wOff = 0;
+                        while (wOff < r) {
+                            if (!outFp || (finalSz > FATX_SPLIT_LIMIT && outPartBytes >= FATX_SPLIT_LIMIT)) {
+                                if (outFp) fclose(outFp);
+                                if (finalSz <= FATX_SPLIT_LIMIT) outFp = fopen(dst.c_str(), "wb");
+                                else { std::vector<char> sp(512, 0); _snprintf(&sp.front(), 512, "%s.%03d", dst.c_str(), splitIdx++); outFp = fopen(&sp.front(), "wb"); }
+                                if (!outFp) return false; outPartBytes = 0;
+                            }
+                            size_t take = r - wOff;
+                            if (finalSz > FATX_SPLIT_LIMIT && outPartBytes + take > FATX_SPLIT_LIMIT) take = (size_t)(FATX_SPLIT_LIMIT - outPartBytes);
+                            if (fwrite(&inBuf.front() + wOff, 1, take, outFp) != take) { fclose(outFp); return false; }
+                            wOff += take; outPartBytes += take;
+                        }
+                    } else {
+                        zst.next_in = &inBuf.front(); zst.avail_in = (unsigned int)r;
+                        while (zst.avail_in > 0) {
+                            zst.next_out = &outBuf.front(); zst.avail_out = (unsigned int)outBuf.size();
+                            int zrc = mz_inflate(&zst, MZ_NO_FLUSH);
+                            size_t produced = outBuf.size() - zst.avail_out; size_t wOff = 0;
+                            while (wOff < produced) {
+                                if (!outFp || (finalSz > FATX_SPLIT_LIMIT && outPartBytes >= FATX_SPLIT_LIMIT)) {
+                                    if (outFp) fclose(outFp);
+                                    if (finalSz <= FATX_SPLIT_LIMIT) outFp = fopen(dst.c_str(), "wb");
+                                    else { std::vector<char> sp(512, 0); _snprintf(&sp.front(), 512, "%s.%03d", dst.c_str(), splitIdx++); outFp = fopen(&sp.front(), "wb"); }
+                                    if (!outFp) { mz_inflateEnd(&zst); return false; } outPartBytes = 0;
+                                }
+                                size_t take = produced - wOff;
+                                if (finalSz > FATX_SPLIT_LIMIT && outPartBytes + take > FATX_SPLIT_LIMIT) take = (size_t)(FATX_SPLIT_LIMIT - outPartBytes);
+                                if (fwrite(&outBuf.front() + wOff, 1, take, outFp) != take) { fclose(outFp); mz_inflateEnd(&zst); return false; }
+                                wOff += take; outPartBytes += take;
+                            }
+                            if (zrc == MZ_STREAM_END) { rem = 0; break; }
+                            if (zrc != MZ_OK) { if (outFp) fclose(outFp); mz_inflateEnd(&zst); return false; }
+                        }
+                    }
+                }
+                if (it.method == 8) mz_inflateEnd(&zst);
+                if (outFp) fclose(outFp);
+            }
+            return count > 0;
+        }
+
+        // Fallback sequential Local File Header walk (skipping 4-byte spanning sig if present)
+        uint64_t cur = (memcmp(&sig.front(), "PK\x07\x08", 4) == 0) ? 4ULL : 0ULL;
         while (cur + 30 <= mv.total) {
             std::vector<uint8_t> lh(30, 0); mv.ReadAt(cur, &lh.front(), 30);
             if (GetLE32(&lh.front()) != 0x04034B50U) break;
@@ -329,15 +583,17 @@ bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn 
                 }
             }
             cur += 30 + nlen + xlen;
-            std::string rel = &nm.front(); for (size_t k = 0; k < rel.size(); ++k) if (rel[k] == '/') rel[k] = '\\';
+            std::string rawRel = &nm.front();
+            bool isDir = (!rawRel.empty() && (rawRel[rawRel.size() - 1] == '/' || rawRel[rawRel.size() - 1] == '\\'));
+            std::string rel = SanitizeRelPath(rawRel);
+            if (rel.empty()) { cur += compSz; continue; }
             std::string dst = std::string(destDir) + "\\" + rel;
-            if (!rel.empty() && rel[rel.size() - 1] == '\\') { EnsureDirTree(dst); continue; }
+            if (isDir) { EnsureDirTree(dst); continue; }
             if (method != 0 && method != 8) { if (logFn) logFn("\x8D" "ZIP Error: Unsupported method %u\x9D" "\n", method); return false; }
             uint64_t finalSz = (uncompSz > 0) ? uncompSz : compSz;
             if (logFn) logFn("ZIP Extracting #%d (%s): %s (%.1f MB)\n", ++count, method == 8 ? "Deflate" : "Store", rel.c_str(), finalSz / (1024.0 * 1024.0));
-            EnsureDirTree(dst.substr(0, dst.find_last_of("\\/")));
+            EnsureParentDir(dst);
             uint64_t rem = compSz, outPartBytes = 0; int splitIdx = 1; FILE *outFp = NULL;
-            std::vector<uint8_t> inBuf(262144), outBuf(262144);
             mz_stream zst; memset(&zst, 0, sizeof(zst));
             if (method == 8 && mz_inflateInit2(&zst, -MZ_DEFAULT_WINDOW_BITS) != MZ_OK) return false;
             while (rem > 0) {
@@ -355,7 +611,8 @@ bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn 
                         }
                         size_t take = r - wOff;
                         if (finalSz > FATX_SPLIT_LIMIT && outPartBytes + take > FATX_SPLIT_LIMIT) take = (size_t)(FATX_SPLIT_LIMIT - outPartBytes);
-                        fwrite(&inBuf.front() + wOff, 1, take, outFp); wOff += take; outPartBytes += take;
+                        if (fwrite(&inBuf.front() + wOff, 1, take, outFp) != take) { fclose(outFp); return false; }
+                        wOff += take; outPartBytes += take;
                     }
                 } else {
                     zst.next_in = &inBuf.front(); zst.avail_in = (unsigned int)r;
@@ -372,7 +629,8 @@ bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn 
                             }
                             size_t take = produced - wOff;
                             if (finalSz > FATX_SPLIT_LIMIT && outPartBytes + take > FATX_SPLIT_LIMIT) take = (size_t)(FATX_SPLIT_LIMIT - outPartBytes);
-                            fwrite(&outBuf.front() + wOff, 1, take, outFp); wOff += take; outPartBytes += take;
+                            if (fwrite(&outBuf.front() + wOff, 1, take, outFp) != take) { fclose(outFp); mz_inflateEnd(&zst); return false; }
+                            wOff += take; outPartBytes += take;
                         }
                         if (zrc == MZ_STREAM_END) { rem = 0; break; }
                         if (zrc != MZ_OK) { if (outFp) fclose(outFp); mz_inflateEnd(&zst); return false; }
@@ -395,8 +653,10 @@ bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn 
         int count = 0;
         std::string curFile; uint64_t curUnpSz = 0, outPartBytes = 0; int splitIdx = 1; FILE *outFp = NULL;
         std::vector<uint8_t> buf(262144);
-        for (size_t vIdx = 0; vIdx < mv.vols.size(); ++vIdx) {
-            uint64_t vBase = mv.vols[vIdx].start, vEnd = vBase + mv.vols[vIdx].len;
+        size_t volLoopCount = mv.isRawSplit ? 1 : mv.vols.size();
+        for (size_t vIdx = 0; vIdx < volLoopCount; ++vIdx) {
+            uint64_t vBase = mv.isRawSplit ? 0ULL : mv.vols[vIdx].start;
+            uint64_t vEnd = mv.isRawSplit ? mv.total : (vBase + mv.vols[vIdx].len);
             uint64_t cur = vBase + (isRar5 ? 8 : 7);
             while (cur + 7 <= vEnd) {
                 if (!isRar5) {
@@ -417,16 +677,17 @@ bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn 
                             nameOff = 40;
                         }
                         if (method != 0x30) { if (outFp) fclose(outFp); if (logFn) logFn("\x8D" "RAR Error: Compressed RAR (0x%02X); re-pack as Store RAR or 7z/ZIP\x9D" "\n", method); return false; }
-                        std::string rel;
-                        for (size_t k = 0; k < nameSz && nameOff + k < hSize && fh[nameOff + k]; ++k) rel += (fh[nameOff + k] == '/' ? '\\' : (char)fh[nameOff + k]);
+                        std::string rawRel;
+                        for (size_t k = 0; k < nameSz && nameOff + k < hSize && fh[nameOff + k]; ++k) rawRel += (fh[nameOff + k] == '/' ? '\\' : (char)fh[nameOff + k]);
+                        std::string rel = SanitizeRelPath(rawRel);
                         std::string dst = std::string(destDir) + "\\" + rel;
-                        if ((hFlags & 0x00E0) == 0x00E0 || (attr & 0x10)) { EnsureDirTree(dst); }
-                        else {
+                        if ((hFlags & 0x00E0) == 0x00E0 || (attr & 0x10)) { if (!rel.empty()) EnsureDirTree(dst); }
+                        else if (!rel.empty()) {
                             if (!(hFlags & 0x0001)) {
                                 if (outFp) { fclose(outFp); outFp = NULL; }
                                 curFile = dst; curUnpSz = unpSz; outPartBytes = 0; splitIdx = 1;
                                 if (logFn) logFn("RAR Extracting #%d: %s (%.1f MB)\n", ++count, rel.c_str(), unpSz / (1024.0 * 1024.0));
-                                EnsureDirTree(dst.substr(0, dst.find_last_of("\\/")));
+                                EnsureParentDir(dst);
                             }
                             uint64_t dataPos = cur + hSize, rem = packSz;
                             while (rem > 0) {
@@ -439,7 +700,8 @@ bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn 
                                 size_t chunk = (size_t)std::min<uint64_t>(rem, buf.size());
                                 if (curUnpSz > FATX_SPLIT_LIMIT && outPartBytes + chunk > FATX_SPLIT_LIMIT) chunk = (size_t)(FATX_SPLIT_LIMIT - outPartBytes);
                                 size_t r = mv.ReadAt(dataPos, &buf.front(), chunk); if (r == 0) { fclose(outFp); return false; }
-                                fwrite(&buf.front(), 1, r, outFp); dataPos += r; rem -= r; outPartBytes += r;
+                                if (fwrite(&buf.front(), 1, r, outFp) != r) { fclose(outFp); return false; }
+                                dataPos += r; rem -= r; outPartBytes += r;
                             }
                             if (!(hFlags & 0x0002) && outFp) { fclose(outFp); outFp = NULL; }
                         }
@@ -470,16 +732,17 @@ bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn 
                         for (int s = 0; p < fh.size(); s += 7) { uint8_t b = fh[p++]; nameLen |= ((uint64_t)(b & 0x7F) << s); if (!(b & 0x80)) break; }
                         uint32_t method = (uint32_t)((compInfo >> 7) & 7);
                         if (method != 0) { if (outFp) fclose(outFp); if (logFn) logFn("\x8D" "RAR5 Error: Compressed RAR5; re-pack as Store RAR or 7z/ZIP\x9D" "\n"); return false; }
-                        std::string rel;
-                        for (size_t k = 0; k < nameLen && p + k < fh.size() && fh[p + k]; ++k) rel += (fh[p + k] == '/' ? '\\' : (char)fh[p + k]);
+                        std::string rawRel;
+                        for (size_t k = 0; k < nameLen && p + k < fh.size() && fh[p + k]; ++k) rawRel += (fh[p + k] == '/' ? '\\' : (char)fh[p + k]);
+                        std::string rel = SanitizeRelPath(rawRel);
                         std::string dst = std::string(destDir) + "\\" + rel;
-                        if (fFlags & 0x0001) { EnsureDirTree(dst); }
-                        else {
+                        if (fFlags & 0x0001) { if (!rel.empty()) EnsureDirTree(dst); }
+                        else if (!rel.empty()) {
                             if (!(hFlags & 0x0008)) {
                                 if (outFp) { fclose(outFp); outFp = NULL; }
                                 curFile = dst; curUnpSz = unpSz; outPartBytes = 0; splitIdx = 1;
                                 if (logFn) logFn("RAR5 Extracting #%d: %s (%.1f MB)\n", ++count, rel.c_str(), unpSz / (1024.0 * 1024.0));
-                                EnsureDirTree(dst.substr(0, dst.find_last_of("\\/")));
+                                EnsureParentDir(dst);
                             }
                             uint64_t dataPos = cur + hdrStart + hSize, rem = dataSz;
                             while (rem > 0) {
@@ -492,7 +755,8 @@ bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn 
                                 size_t chunk = (size_t)std::min<uint64_t>(rem, buf.size());
                                 if (curUnpSz > FATX_SPLIT_LIMIT && outPartBytes + chunk > FATX_SPLIT_LIMIT) chunk = (size_t)(FATX_SPLIT_LIMIT - outPartBytes);
                                 size_t r = mv.ReadAt(dataPos, &buf.front(), chunk); if (r == 0) { fclose(outFp); return false; }
-                                fwrite(&buf.front(), 1, r, outFp); dataPos += r; rem -= r; outPartBytes += r;
+                                if (fwrite(&buf.front(), 1, r, outFp) != r) { fclose(outFp); return false; }
+                                dataPos += r; rem -= r; outPartBytes += r;
                             }
                             if (!(hFlags & 0x0010) && outFp) { fclose(outFp); outFp = NULL; }
                         }

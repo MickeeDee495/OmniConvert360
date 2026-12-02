@@ -1,4 +1,4 @@
-import os, subprocess
+import os, struct, subprocess
 
 DEV_ROOT = r"C:\Users\User\Documents\Project\xbox360-dev"
 BIN = os.path.join(DEV_ROOT, "sdk-compiler")
@@ -65,8 +65,27 @@ cfg_out = os.path.join(OUT, "xexconfig.xml")
 libs = ["xapilib.lib", "d3d9.lib", "d3dx9.lib", "xgraphics.lib", "xboxkrnl.lib", "xaudio2.lib", r"C:\Users\User\Documents\Project\xbox360-dev\X-Store\Release\miniz.lib"]
 run_tool("link.exe", ["/nologo", "/INCREMENTAL:NO", "/DEBUG:NONE", "/OPT:REF", "/OPT:ICF", "/ENTRY:mainCRTStartup", "/SUBSYSTEM:XBOX", f"/LIBPATH:{LIB}", r"/LIBPATH:C:\Users\User\Documents\Project\xbox360-dev\sdk-xdk\XDK\lib\xbox", f"/OUT:{pe_out}"] + objs + libs)
 
+spa_section = ""
+icon64_path = os.path.abspath("Media/icon_64.png")
+if os.path.exists(icon64_path):
+    with open(icon64_path, "rb") as f:
+        png_bytes = f.read()
+    title_u16 = "OmniConvert360".encode("utf-16-be")
+    xstr_body = struct.pack(">HHH", 1, 0x8000, len(title_u16)) + title_u16
+    xstr_bytes = b"XSTR" + struct.pack(">II", 0x00010000, len(xstr_body)) + xstr_body
+    xdbf_hdr = b"XDBF" + struct.pack(">IIIII", 0x00010000, 2, 2, 1, 1)
+    entries = (
+        struct.pack(">HQII", 2, 0x8000, 0, len(png_bytes)) +
+        struct.pack(">HQII", 3, 1, len(png_bytes), len(xstr_bytes))
+    )
+    free_tbl = struct.pack(">II", len(png_bytes) + len(xstr_bytes), 0)
+    spa_out = os.path.join(OUT, "4F4D0001.spa")
+    with open(spa_out, "wb") as f:
+        f.write(xdbf_hdr + entries + free_tbl + png_bytes + xstr_bytes)
+    spa_section = f'<section name="4F4D0001" file="{spa_out}" memory="RO"/>'
+
 with open(cfg_out, "w", encoding="ascii") as f:
-    f.write(f'<xex><titleid id="0x4F4D0001"/><section name="font" file="{font_xpr}" memory="RO"/></xex>\n')
+    f.write(f'<xex><titleid id="0x4F4D0001"/><section name="font" file="{font_xpr}" memory="RO"/>{spa_section}</xex>\n')
 
 run_tool("imagexex.exe", ["/nologo", f"/CONFIG:{cfg_out}", f"/IN:{os.path.join(OUT, 'ISO2GOD.pe')}", f"/OUT:{xex_out}"])
 print("SUCCESS! Built", xex_out)
