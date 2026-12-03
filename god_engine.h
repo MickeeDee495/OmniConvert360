@@ -63,5 +63,10 @@ int DetectSourceCategory(const char *sourcePath);
 void CleanupStagedIconTempFiles(void);
 bool StageIconCandidateToTemp(int slotIdx, const unsigned char *pngBytes, unsigned int pngLen, char *outTempPath, unsigned int outTempPathCap);
 int LoadStagedIconFromTemp(const char *tempPath, unsigned char *outPng, unsigned int maxPngLen);
+
+// Direct single-pass streaming ZIP (.zip or .zip.001) -> GOD / Folder (skips 7.3 GiB temp ISO).
+// Returns: 0 = success, 2 = not eligible / out-of-order (caller falls back), 1 = error.
+int ConvertZipToGodDirect(const char *zipPath, const char *driveRoot, const char *fallbackTitle, GodLogCallback logFn);
+int ConvertZipToFolderDirect(const char *zipPath, const char *driveRoot, const char *gamesDirName, const char *xgamesDirName, const char *fallbackTitle, GodLogCallback logFn);
 #endif
 

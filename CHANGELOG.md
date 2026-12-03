@@ -1,5 +1,25 @@
 # Changelog
 
+## v3.1 - Direct Single-Pass Streaming ZIP -> GOD / Folder & Resilient 2-Stage Retry Queue
+
+### Direct Single-Pass Streaming ZIP Engine (`god_engine.cpp` / `god_engine.h`)
+- **Direct ZIP → GOD (`ConvertZipToGodDirect`):**
+  - Streams `.iso` entries straight out of single `.zip` and multi-part `.zip.001`/`.zip.002`… archives directly into staged GOD `Data0000..Data00xx` files — **completely skipping the 7.3 GiB temp ISO extraction step**.
+  - Detects XGD2 (`0x0FD90000`), XGD3 (`0x02080000`), OG Xbox (`0x18300000`), and raw XISO (`0x0`) partitions on the fly, reads metadata back via `GodDiscStream::OpenDataDir`, trims unused trailing padding parts/blocks to exact partial-trim size, chains Master Hash Tables, renames into `Content\0000000000000000\<TitleID>\<00007000|00005000>\`, and writes the `LIVE` header.
+- **Direct ZIP → Folder (`ConvertZipToFolderDirect`):**
+  - Streams `.iso` files straight out of `.zip` / `.zip.001` archives into `GAMES\` or `XGAMES\` (automatically skipping `$SystemUpdate` / `$$ystemUpdate`) with zero temp ISO.
+- **Unconditional Standard Fallback:**
+  - Any unsupported ZIP, non-ISO archive, out-of-order XISO layout, or streaming error automatically cleans up staging and falls back to the standard `ExtractArchiveToDir` → `ConvertUniversal` pipeline.
+
+### Resilient Per-Item Temp Folders, 2-Stage Retry Queue & Space Guard (`queue_persist.h` / `main.cpp`)
+- **Enumerated Per-Item Temp Folders:** Each queued item gets an ID (`n1`, `n2`, …) and its own isolated temp directory (`<Dest>\omni_tmp\<id>`), preventing skipped/failed items from having their partial work overwritten by subsequent items.
+- **Persistent 2-Stage Retry Queue (`game:\omni_retry_queue.txt`):**
+  - Failed batch items preserve their temp folder and automatically transfer to the retry queue, which runs after the primary batch finishes.
+  - **Retry 1/2 (Resume Temp):** Retries once using existing verified temp data.
+  - **Retry 2/2 (Fresh):** If Retry 1 fails, clears temp data and moves the item to the **back** of the retry queue for one final fresh attempt.
+  - **Permanent Failure Logging:** Items that fail both retries are cleaned up and permanently logged to `game:\omni_failed_log.txt`.
+- **Disk Space Guard (10 GiB Floor):** Automatically purges the oldest Stage 1 retry temp folder (promoting that item to Stage 2 fresh retry) if destination free space drops below 10 GiB.
+
 ## v3.0 - Master Toolbox: Library Shortcuts, Auto-Routed Outputs, Portable Saves, Batch GOD Patcher & Full Conversion Matrix
 
 ### All-In-One GOD Patcher & Batch Toolbox (`main.cpp` / `god_engine.cpp` / `god_engine.h`)

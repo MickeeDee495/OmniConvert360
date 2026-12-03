@@ -2,7 +2,7 @@ c<p align="center">
   <img src="icon.png" width="128" height="128" alt="OmniConvert360 Icon" />
 </p>
 
-# OmniConvert360 v3.0
+# OmniConvert360 v3.1
 
 **Author:** **MickeeDee495**
 

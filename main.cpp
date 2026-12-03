@@ -382,8 +382,11 @@ struct QueueItem {
     int itemMode;
     std::string customTitle;
     std::vector<unsigned char> customPng;
-    QueueItem() : deleteAfter(false), itemMode(-1) {}
+    std::string itemId;
+    int retryStage;
+    QueueItem() : deleteAfter(false), itemMode(-1), retryStage(0) {}
 };
+#include "saver_engine.h"
 #include "queue_persist.h"
 
 static bool RunAuroraTargetIfPresent() {
@@ -417,7 +420,7 @@ static bool RunAuroraTargetIfPresent() {
     AppFolders cfg;
     LoadAppFolders(cfg);
     ClearScreen();
-    LogPrintf("OmniConvert360 v3.0 (Aurora Launch Mode)\nSource: %s\nDest  : %s\nMode  : %s\n\n",
+    LogPrintf("OmniConvert360 v3.1 (Aurora Launch Mode)\nSource: %s\nDest  : %s\nMode  : %s\n\n",
               srcPath, destDrive.c_str(), mNames[outMode]);
 
     const char *base = strrchr(srcPath, '\\');
@@ -1341,23 +1344,8 @@ static void RunBatchGodPatchMenu(const std::vector<std::string> &paths, const st
     }
 }
 
-static int g_saverStyle = 0; // 0=Confetti->Matrix, 1=Confetti, 2=Matrix, 3=Starfield
-static int g_saverColor = 0; // 0=Rainbow, 1=Green, 2=Cyan, 3=Gold, 4=Red, 5=White
-static void LoadSaverSettings() { FILE *f = fopen("game:\\screensaver.ini", "r"); if (f) { fscanf(f, "%d %d", &g_saverStyle, &g_saverColor); fclose(f); } }
-static void SaveSaverSettings() { FILE *f = fopen("game:\\screensaver.ini", "w"); if (f) { fprintf(f, "%d %d\n", g_saverStyle, g_saverColor); fclose(f); } }
-static char GetSaverCol(int t, int idx, DWORD s) {
-    const char *rb = "\x8D\x82\x90\x81\x83\x8F\x84\x85"; // Red, Orange, Gold, Green, Cyan, Blue, Purple, Pink
-    if (t == 1) return idx == 0 ? '\x9D' : '\x81'; // Matrix Green
-    if (t == 2) return idx == 0 ? '\x9D' : '\x83'; // Cyber Cyan
-    if (t == 3) return idx == 0 ? '\x9D' : '\x90'; // Solar Gold
-    if (t == 4) return idx == 0 ? '\x9D' : '\x8D'; // Crimson Red
-    if (t == 5) return '\x9D';                     // Pure White
-    if (t == 6) return idx == 0 ? '\x9D' : '\x82'; // Blaze Orange
-    if (t == 7) return idx == 0 ? '\x9D' : '\x8F'; // Electric Blue
-    if (t == 8) return idx == 0 ? '\x9D' : '\x84'; // Royal Purple
-    if (t == 9) return idx == 0 ? '\x9D' : '\x85'; // Neon Pink
-    return rb[(idx + (int)(s & 7)) % 8];
-}
+static void LoadSaverSettings() { SaverLoadSettings(); }
+static void SaveSaverSettings() { SaverSaveSettings(); }
 static void ShowSaveDataNeededAlert() {
     if (g_needSaveTitles.empty()) return;
     FILE *nf = fopen("game:\\needs_savedata.txt", "w");
@@ -1383,103 +1371,11 @@ static void ShowSaveDataNeededAlert() {
     }
 }
 static void ShowRainbowCelebration(const char *headline, const char *detail, bool forceMinConfetti = true, bool showMessage = true) {
-    WaitButtonRelease();
-    UINT fw = 88, fh = 28;
-    g_con.GetFullScreenGridSize(&fw, &fh);
-    const int W = (fw >= 40 && fw <= 160) ? (int)fw : 88;
-    const int H = (fh >= 16 && fh <= 64) ? (int)fh : 28;
-    DWORD startTick = GetTickCount(), seed = GetTickCount();
-    const char *cGlyphs = "*+o.#~*", *mGlyphs = "0123456789ABCDEFXYZ#$%@*+=:<>";
-    int numMG = (int)strlen(mGlyphs), burst = 0;
-    struct Pt { int x, y, vx, vy, c, g, l; }; std::vector<Pt> pts(96);
-    for (size_t i = 0; i < pts.size(); ++i) { seed = seed * 1664525U + 1013904223U; pts[i].x = (int)((seed >> 8) % W); pts[i].y = (int)((seed >> 16) % H); pts[i].vx = (i % 5 == 0) ? 1 : (i % 5 == 1 ? -1 : 0); pts[i].vy = 1; pts[i].c = (int)(i % 5); pts[i].g = (int)(i % 7); pts[i].l = 12; }
-    std::vector<int> hy(W, 0), tl(W, 5), sp(W, 1), tk(W, 0);
-    for (int c = 0; c < W; ++c) { seed = seed * 1664525U + 1013904223U; hy[c] = (int)((seed >> 8) % H); tl[c] = 4 + (int)((seed >> 16) % 9); sp[c] = 1 + (int)((seed >> 24) % 2); }
-    int boxW = 52;
-    int boxL = (W > boxW) ? ((W - boxW) / 2) : 0;
-    int boxTop = (H > 9) ? ((H - 7) / 2) : 2;
-    XINPUT_STATE st;
-    for (;;) {
-        ZeroMemory(&st, sizeof(st));
-        if (XInputGetState(0, &st) == ERROR_SUCCESS) {
-            bool anyStick = (abs(st.Gamepad.sThumbLX) > 16000 || abs(st.Gamepad.sThumbLY) > 16000);
-            if (!showMessage) {
-                if (st.Gamepad.wButtons != 0 || anyStick) { WaitButtonRelease(); return; }
-            } else {
-                if (st.Gamepad.wButtons & XINPUT_GAMEPAD_A) { WaitButtonRelease(); return; }
-                if (st.Gamepad.wButtons != 0 || anyStick) { startTick = GetTickCount(); }
-            }
-        }
-        if (showMessage && forceMinConfetti && ((GetTickCount() - startTick) >= 60000U)) {
-            ShowRainbowCelebration(NULL, NULL, false, false);
-            WaitButtonRelease();
-            Sleep(120);
-            startTick = GetTickCount();
-            continue;
-        }
-        int stNow = (showMessage && forceMinConfetti) ? 0 : g_saverStyle;
-        int colNow = (showMessage && forceMinConfetti) ? 0 : g_saverColor;
-        std::vector<std::string> grid(H, std::string(W, ' ')), cg(H, std::string(W, '\x9D'));
-        if (stNow == 0) {
-            if (++burst % 10 == 0) { seed = seed * 1664525U + 1013904223U; int bx = 4 + (int)((seed >> 8) % (W - 8)), by = 2 + (int)((seed >> 16) % (H - 4)); int dx[] = { -2,0,2,-2,2,-1,0,1 }, dy[] = { -1,-1,-1,0,0,1,1,1 }; for (int k = 0; k < 8; ++k) { size_t idx = (size_t)((burst + k) % pts.size()); pts[idx].x = bx; pts[idx].y = by; pts[idx].vx = dx[k]; pts[idx].vy = dy[k]; pts[idx].c = (burst + k) % 5; pts[idx].g = k % 7; pts[idx].l = 10; } }
-            for (size_t i = 0; i < pts.size(); ++i) { if (pts[i].y >= 0 && pts[i].y < H && pts[i].x >= 0 && pts[i].x < W) { grid[pts[i].y][pts[i].x] = cGlyphs[pts[i].g]; cg[pts[i].y][pts[i].x] = GetSaverCol(colNow, pts[i].c, (DWORD)i); } pts[i].x = (pts[i].x + pts[i].vx + W) % W; pts[i].y += pts[i].vy; if (--pts[i].l <= 0 || pts[i].y >= H || pts[i].y < 0) { seed = seed * 1664525U + 1013904223U; pts[i].x = (int)((seed >> 8) % W); pts[i].y = 0; pts[i].vx = (i % 3 == 0) ? 1 : (i % 3 == 1 ? -1 : 0); pts[i].vy = 1; pts[i].c = (pts[i].c + 1) % 5; pts[i].l = H + 2; } }
-        } else if (stNow == 1) {
-            for (int c = 0; c < W; ++c) { for (int r = 0; r < H; ++r) { int d = hy[c] - r; if (d < 0) d += H; if (d == 0) { seed = seed * 1664525U + 1013904223U; grid[r][c] = mGlyphs[(seed >> 12) % numMG]; cg[r][c] = GetSaverCol(colNow, 0, c); } else if (d < tl[c]) { grid[r][c] = mGlyphs[(c * 7 + r * 13 + hy[c]) % numMG]; cg[r][c] = GetSaverCol(colNow, 1, c + r); } } if (++tk[c] >= sp[c]) { tk[c] = 0; hy[c] = (hy[c] + 1) % H; } }
-        } else {
-            for (size_t i = 0; i < pts.size(); ++i) { int cx = W / 2, cy = H / 2, dx = pts[i].x - cx, dy = pts[i].y - cy; if (!dx && !dy) dx = 1; pts[i].x += (dx > 0 ? 1 : (dx < 0 ? -1 : 0)) * (abs(dx) > 18 ? 2 : 1); pts[i].y += (dy > 0 ? 1 : (dy < 0 ? -1 : 0)); if (pts[i].x < 0 || pts[i].x >= W || pts[i].y < 0 || pts[i].y >= H) { seed = seed * 1664525U + 1013904223U; pts[i].x = cx - 6 + (int)((seed >> 8) % 13); pts[i].y = cy - 3 + (int)((seed >> 16) % 7); } grid[pts[i].y][pts[i].x] = abs(pts[i].x - cx) > 22 ? '*' : '.'; cg[pts[i].y][pts[i].x] = GetSaverCol(colNow, (int)(i % 5), (DWORD)i); }
-        }
-        std::vector<std::string> rendered(H);
-        std::vector<const char *> linePtrs(H);
-        for (int r = 0; r < H; ++r) {
-            if (showMessage && headline && r >= boxTop && r <= boxTop + 6) {
-                if (r == boxTop || r == boxTop + 6) { rendered[r] = "\x01\x90==================================================\x9D"; }
-                else if (r == boxTop + 1) { char b[96]; _snprintf(b, sizeof(b), "\x01\x81%s\x9D", headline); rendered[r] = b; }
-                else if (r == boxTop + 3) { char b[96]; _snprintf(b, sizeof(b), "\x01\x9D%s\x9D", detail ? detail : ""); rendered[r] = b; }
-                else if (r == boxTop + 5) { rendered[r] = "\x01\x81Press A to continue...\x9D"; }
-                else { rendered[r] = ""; }
-                linePtrs[r] = rendered[r].c_str();
-                continue;
-            }
-            std::string line; line.reserve(W + 32);
-            char lc = '\x9D';
-            for (int c = 0; c < W; ++c) { if (grid[r][c] != ' ' && cg[r][c] != lc) { line += cg[r][c]; lc = cg[r][c]; } line += grid[r][c]; }
-            if (lc != '\x9D') line += "\x9D";
-            rendered[r] = line;
-            linePtrs[r] = rendered[r].c_str();
-        }
-        g_con.DisplayFullScreenLines(&linePtrs.front(), (UINT)H, (UINT)W);
-        Sleep(95);
-    }
+    SaverRunScreen(g_con, showMessage ? headline : NULL, showMessage ? detail : NULL, showMessage && forceMinConfetti);
 }
 
 static void ShowScreensaverSettingsMenu() {
-    const char *sNames[] = { "Confetti", "Matrix Digital Rain", "Starfield Warp" };
-    const char *cNames[] = {
-        "\x8D" "R\x82" "a\x90" "i\x81" "n\x83" "b\x8F" "o\x84" "w \x85" "(8-Color)\x9D",
-        "\x81" "Matrix Green\x9D",
-        "\x83" "Cyber Cyan\x9D",
-        "\x90" "Solar Gold\x9D",
-        "\x8D" "Crimson Red\x9D",
-        "\x9D" "Pure White\x9D",
-        "\x82" "Blaze Orange\x9D",
-        "\x8F" "Electric Blue\x9D",
-        "\x84" "Royal Purple\x9D",
-        "\x85" "Neon Pink\x9D"
-    };
-    int origStyle = g_saverStyle, origColor = g_saverColor;
-    WaitButtonRelease(); WORD prev = 0; XINPUT_STATE st;
-    for (;;) {
-        char buf[512]; _snprintf(buf, sizeof(buf), "OmniConvert360 - Screensaver Settings\n=====================================\n(Activates after 1 min idle on menus & success screen)\n\n  \x90" "Style [LB/RB]:\x9D  %s\n  \x90" "Color [Y]:\x9D      %s\n\n  \x8F" "[X]\x9D Preview Selected Screensaver\n  \x81" "[A]\x9D Save & Return\n  \x8D" "[B]\x9D Back (Cancel)\n", sNames[g_saverStyle % 3], cNames[g_saverColor % 10]);
-        g_con.ClearNoRender(); g_con.Display(buf);
-        ZeroMemory(&st, sizeof(st)); WORD btn = (XInputGetState(0, &st) == ERROR_SUCCESS) ? st.Gamepad.wButtons : 0; WORD prs = btn & ~prev; prev = btn;
-        if (prs & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_DPAD_LEFT)) g_saverStyle = (g_saverStyle + 2) % 3;
-        if (prs & (XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_DPAD_RIGHT)) g_saverStyle = (g_saverStyle + 1) % 3;
-        if (prs & (XINPUT_GAMEPAD_Y | XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN)) g_saverColor = (g_saverColor + 1) % 10;
-        if (prs & XINPUT_GAMEPAD_X) { ShowRainbowCelebration(NULL, NULL, false, false); prev = 0; }
-        if (prs & XINPUT_GAMEPAD_A) { SaveSaverSettings(); WaitButtonRelease(); return; }
-        if (prs & XINPUT_GAMEPAD_B) { g_saverStyle = origStyle; g_saverColor = origColor; WaitButtonRelease(); return; }
-        Sleep(40);
-    }
+    SaverShowSettingsMenu(g_con, "OmniConvert360");
 }
 int main() {
     MountDrives();
