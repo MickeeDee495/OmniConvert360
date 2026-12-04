@@ -435,7 +435,7 @@ static bool RunAuroraTargetIfPresent() {
     AppFolders cfg;
     LoadAppFolders(cfg);
     ClearScreen();
-    LogPrintf("OmniConvert360 v3.2 (Aurora Launch Mode)\nSource: %s\nDest  : %s\nMode  : %s\n\n",
+    LogPrintf("OmniConvert360 v3.3 (Aurora Launch Mode)\nSource: %s\nDest  : %s\nMode  : %s\n\n",
               srcPath, destDrive.c_str(), mNames[outMode]);
 
     const char *base = strrchr(srcPath, '\\');
@@ -1560,7 +1560,7 @@ int main() {
             browseStr = pathStack.back();
         }
         char hdrBuf[1024];
-        _snprintf(hdrBuf, sizeof(hdrBuf), "OmniConvert360 All-in-One Converter | Queued: %u\nMode [LB/RB]: %s\n\x90" "Dest [Y]:\x9D" " %s\nBrowse: %s\n\n",
+        _snprintf(hdrBuf, sizeof(hdrBuf), "OmniConvert360 v3.3 All-in-One Converter | Queued: %u\nMode [LB/RB]: %s\n\x90" "Dest [Y]:\x9D" " %s\nBrowse: %s\n\n",
                   (unsigned int)queue.size(), modeNames[outMode], destDrives[destDriveIdx], browseStr.c_str());
         std::string frame = hdrBuf;
         if (labels.empty()) frame += (outMode == 4) ? "  (No installed GOD titles found on this drive)\n" : "  (No folders, .iso, archives, or GOD headers here)\n";

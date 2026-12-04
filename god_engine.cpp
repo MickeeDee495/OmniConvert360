@@ -1166,8 +1166,18 @@ static void ExtractTitleFromXexTail(DiscStream *disc, uint32_t xexSector, uint32
                 if (!disc->ReadBytes(curOff, &compBuf.front(), blkSz)) break;
                 if (hasAes) XeCryptAesCbc(&gameAes, &compBuf.front(), (DWORD)(blkSz & ~15U), &compBuf.front(), aesIv, FALSE);
                 uint32_t nextBlk = RdBE32(&compBuf.front());
-                const uint8_t *srcPtr = &compBuf.front() + 24;
-                SIZE_T srcRem = (SIZE_T)(blkSz - 24);
+                const uint8_t *srcStart = &compBuf.front() + 24;
+                const uint8_t *srcEnd = &compBuf.front() + blkSz;
+                // Walk 2-byte BE sub-chunk framing to find the exact end before 0x0000 + AES padding
+                const uint8_t *walk = srcStart;
+                while (walk + 2 <= srcEnd) {
+                    uint16_t subLen = RdBE16(walk);
+                    if (subLen == 0) break;
+                    if (walk + 2 + subLen > srcEnd) { walk = srcEnd; break; }
+                    walk += 2 + subLen;
+                }
+                const uint8_t *srcPtr = srcStart;
+                SIZE_T srcRem = (SIZE_T)(walk - srcStart);
                 bool streamErr = false;
                 while (srcRem > 0 && totalDecomp < MAX_DECOMP_BYTES) {
                     SIZE_T dstLen = decBuf.size(), srcUsed = srcRem;
@@ -1195,7 +1205,11 @@ static void ExtractTitleFromXexTail(DiscStream *disc, uint32_t xexSector, uint32
             FILE *rf = fopen(tmpPath.c_str(), "rb");
             if (rf) {
                 fseek(rf, 0, SEEK_END); long fLen = ftell(rf); fseek(rf, 0, SEEK_SET);
-                LogPrintf("  [XEX2] LZX decompressed %ld bytes (%u blks, hr=0x%08X) -> scanning XDBF\n", fLen, (unsigned int)blocksDone, (unsigned int)lastHr);
+                uint8_t peMagic[4] = {0,0,0,0};
+                if (fLen >= 4) { fread(peMagic, 1, 4, rf); fseek(rf, 0, SEEK_SET); }
+                LogPrintf("  [XEX2] LZX decompressed %ld bytes (%u blks, hr=0x%08X, magic=%02X%02X%02X%02X) -> scanning XDBF\n",
+                          fLen, (unsigned int)blocksDone, (unsigned int)lastHr,
+                          peMagic[0], peMagic[1], peMagic[2], peMagic[3]);
                 ScanSeekableFileForXdbfTitle(rf, fLen, outTitle, outPng);
                 LogPrintf("  [XEX2] XDBF scan done (png=%u)\n", outPng ? (unsigned int)outPng->size() : 0U);
                 if (outPng && outPng->empty()) {
