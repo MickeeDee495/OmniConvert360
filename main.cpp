@@ -10,6 +10,7 @@
 #include "AtgInput.h"
 #include "AtgUtil.h"
 #include "god_engine.h"
+#include "title_db.h"
 #include "archive_io.h"
 
 #ifndef INVALID_FILE_ATTRIBUTES
@@ -31,6 +32,19 @@ IDirect3DDevice9 *g_pSharedD3DDevice = NULL;
 static bool g_clearNext = false;
 
 static bool g_logAtLineStart = true;
+static unsigned int g_logWriteCount = 0;
+
+static void RotateLogIfOversized() {
+    const DWORD MAX_LOG_BYTES = 262144U; // 256 KB cap; keeps at most 1 .old.txt backup
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExA("game:\\omniconvert_log.txt", GetFileExInfoStandard, &fad)) {
+        if (fad.nFileSizeHigh > 0 || fad.nFileSizeLow >= MAX_LOG_BYTES) {
+            DeleteFileA("game:\\omniconvert_log.old.txt");
+            MoveFileA("game:\\omniconvert_log.txt", "game:\\omniconvert_log.old.txt");
+            g_logAtLineStart = true;
+        }
+    }
+}
 
 void LogPrintf(const char *fmt, ...) {
     char buf[2048];
@@ -39,6 +53,7 @@ void LogPrintf(const char *fmt, ...) {
     _vsnprintf(buf, sizeof(buf) - 1, fmt, args);
     buf[sizeof(buf) - 1] = '\0';
     va_end(args);
+    if ((g_logWriteCount++ & 31U) == 0) RotateLogIfOversized();
     FILE *lf = fopen("game:\\omniconvert_log.txt", "a");
     if (lf) {
         SYSTEMTIME st;
@@ -420,7 +435,7 @@ static bool RunAuroraTargetIfPresent() {
     AppFolders cfg;
     LoadAppFolders(cfg);
     ClearScreen();
-    LogPrintf("OmniConvert360 v3.1 (Aurora Launch Mode)\nSource: %s\nDest  : %s\nMode  : %s\n\n",
+    LogPrintf("OmniConvert360 v3.2 (Aurora Launch Mode)\nSource: %s\nDest  : %s\nMode  : %s\n\n",
               srcPath, destDrive.c_str(), mNames[outMode]);
 
     const char *base = strrchr(srcPath, '\\');
@@ -567,16 +582,51 @@ static std::string NormalizePreviewTitle(const std::string &rawTitle) {
     }
     return expanded;
 }
+static unsigned int ReadTitleIdFromGodHeader(const std::string &hdrPath) {
+    FILE *f = fopen(hdrPath.c_str(), "rb");
+    if (f) {
+        unsigned char b[4] = {0, 0, 0, 0};
+        if (fseek(f, 0x360, SEEK_SET) == 0 && fread(b, 1, 4, f) == 4) {
+            fclose(f);
+            unsigned int tid = ((unsigned int)b[0] << 24) | ((unsigned int)b[1] << 16) | ((unsigned int)b[2] << 8) | (unsigned int)b[3];
+            if (tid != 0) return tid;
+        } else {
+            fclose(f);
+        }
+    }
+    // Fallback: parse 8-hex TitleID segment from path (...\\XXXXXXXX\\00007000\\...)
+    size_t pos = 0;
+    while (pos < hdrPath.size()) {
+        size_t next = hdrPath.find_first_of("\\/", pos);
+        if (next == std::string::npos) next = hdrPath.size();
+        if (next - pos == 8) {
+            bool allHex = true;
+            for (size_t k = pos; k < next; ++k) {
+                char c = hdrPath[k];
+                if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))) { allHex = false; break; }
+            }
+            if (allHex && _strnicmp(hdrPath.c_str() + pos, "00007000", 8) != 0 && _strnicmp(hdrPath.c_str() + pos, "00005000", 8) != 0 && _strnicmp(hdrPath.c_str() + pos, "00000000", 8) != 0) {
+                unsigned int tid = (unsigned int)strtoul(hdrPath.substr(pos, 8).c_str(), NULL, 16);
+                if (tid != 0) return tid;
+            }
+        }
+        pos = next + 1;
+    }
+    return 0;
+}
+
 static bool PromptPatchTitleModeAndEdit(const std::string &hdrPath, const std::string &baseTitle, std::string &outCustomTitle) {
-    (void)hdrPath;
-    std::string autoPreview = NormalizePreviewTitle(baseTitle);
+    unsigned int tid = ReadTitleIdFromGodHeader(hdrPath);
+    const char *dbTitle = LookupTitleById(tid);
+    std::string autoPreview = (dbTitle && dbTitle[0]) ? std::string(dbTitle) : NormalizePreviewTitle(baseTitle);
     bool customMode = false;
     WaitButtonRelease();
     for (;;) {
         std::string scr = "\n  ==========================================================\n";
         scr += "  PATCH TITLE MODE: AUTOMATIC vs. CUSTOM\n";
         scr += "  ==========================================================\n\n";
-        scr += "  Normalized Title Preview: " + autoPreview + "\n\n";
+        scr += "  Current Header Title    : " + baseTitle + "\n";
+        scr += "  Normalized Title Preview: \x81" + autoPreview + "\x9D\n\n";
         if (!customMode) {
             scr += "  \x8F> Automatic Full Title (Cleaned & Expanded)\x9D\n";
             scr += "    Custom Title (Opens On-Screen Keypad)\n\n";
@@ -1291,7 +1341,9 @@ static bool RunGodPatchToolSubmenu(const std::string &hdrPath, const std::string
 
 static void RunBatchGodPatchMenu(const std::vector<std::string> &paths, const std::vector<std::string> &labels, bool &dirDirty) {
     if (paths.empty()) return;
-    const char *opts[4] = {
+    const int kBatchOpts = 5;
+    const char *opts[kBatchOpts] = {
+        "Batch ALL-IN-ONE Update ALL Headers (Backup + Titles + Icons + Unlock)",
         "Batch Backup ALL 44KB Headers (game:\\header_backups\\)",
         "Batch Unlock ALL GOD License Headers (LIVE + 0xFF)",
         "Batch Verify & Repair ALL Header SHA-1 & SVOD Info",
@@ -1307,7 +1359,7 @@ static void RunBatchGodPatchMenu(const std::vector<std::string> &paths, const st
             "  ==========================================================\n\n",
             (unsigned int)paths.size());
         std::string scr = hdr;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kBatchOpts; ++i) {
             scr += (i == sel) ? "  \x8F> " : "    ";
             scr += opts[i];
             if (i == sel) scr += "\x9D";
@@ -1317,8 +1369,8 @@ static void RunBatchGodPatchMenu(const std::vector<std::string> &paths, const st
         g_con.ClearNoRender(); g_con.Display(scr.c_str());
         XINPUT_STATE st;
         if (XInputGetState(0, &st) == ERROR_SUCCESS) {
-            if (st.Gamepad.wButtons & XINPUT_GAMEPAD_DPAD_UP) { sel = (sel + 3) % 4; WaitButtonRelease(); }
-            else if (st.Gamepad.wButtons & XINPUT_GAMEPAD_DPAD_DOWN) { sel = (sel + 1) % 4; WaitButtonRelease(); }
+            if (st.Gamepad.wButtons & XINPUT_GAMEPAD_DPAD_UP) { sel = (sel + kBatchOpts - 1) % kBatchOpts; WaitButtonRelease(); }
+            else if (st.Gamepad.wButtons & XINPUT_GAMEPAD_DPAD_DOWN) { sel = (sel + 1) % kBatchOpts; WaitButtonRelease(); }
             else if (st.Gamepad.wButtons & XINPUT_GAMEPAD_B) { WaitButtonRelease(); return; }
             else if (st.Gamepad.wButtons & XINPUT_GAMEPAD_A) {
                 WaitButtonRelease();
@@ -1328,10 +1380,17 @@ static void RunBatchGodPatchMenu(const std::vector<std::string> &paths, const st
                 for (size_t i = 0; i < paths.size(); ++i) {
                     LogPrintf("[%u/%u] %s\n", (unsigned int)(i + 1), (unsigned int)paths.size(), labels[i].c_str());
                     int rc = 1;
-                    if (sel == 0) { char bp[320] = {0}; rc = BackupGodHeaderToAppDir(paths[i].c_str(), bp, sizeof(bp), LogPrintf); }
-                    else if (sel == 1) rc = UnlockGodLicenseHeader(paths[i].c_str(), LogPrintf);
-                    else if (sel == 2) rc = RepairGodSha1AndSvodHeader(paths[i].c_str(), LogPrintf);
-                    else if (sel == 3) rc = VerifyGodFullIntegrity(paths[i].c_str(), LogPrintf);
+                    if (sel == 0) {
+                        char bp[320] = {0};
+                        BackupGodHeaderToAppDir(paths[i].c_str(), bp, sizeof(bp), LogPrintf);
+                        int prc = PatchGodStorageIconWithOptions(paths[i].c_str(), NULL, NULL, 0, LogPrintf);
+                        int urc = UnlockGodLicenseHeader(paths[i].c_str(), LogPrintf);
+                        rc = (prc == 0 && urc == 0) ? 0 : 1;
+                    }
+                    else if (sel == 1) { char bp[320] = {0}; rc = BackupGodHeaderToAppDir(paths[i].c_str(), bp, sizeof(bp), LogPrintf); }
+                    else if (sel == 2) rc = UnlockGodLicenseHeader(paths[i].c_str(), LogPrintf);
+                    else if (sel == 3) rc = RepairGodSha1AndSvodHeader(paths[i].c_str(), LogPrintf);
+                    else if (sel == 4) rc = VerifyGodFullIntegrity(paths[i].c_str(), LogPrintf);
                     if (rc == 0) okCnt++; else failCnt++;
                 }
                 LogPrintf("\n  === Batch Complete: %d OK, %d Failed ===\n  Press A or B to return.\n", okCnt, failCnt);
