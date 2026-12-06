@@ -1,6 +1,6 @@
 import os, struct, subprocess
 
-DEV_ROOT = r"C:\Users\User\Documents\Project\xbox360-dev"
+DEV_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(DEV_ROOT, "sdk-compiler")
 XEDK = os.environ.get("XEDK", r"C:\Program Files (x86)\Microsoft Xbox 360 SDK")
 if not os.path.exists(os.path.join(XEDK, "include", "xbox", "xtl.h")):
@@ -24,7 +24,9 @@ def run_tool(exe, args):
 font_xpr = os.path.join(OUT, "Media", "Fonts", "font.xpr")
 run_tool("Bundler.exe", [os.path.abspath("Media/Fonts/font.rdf"), "-o", font_xpr])
 
-cflags = ["/nologo", "/c", "/O2", "/MT", "/EHsc-", "/GR-", "/GS-", "/Gy", "/W3", "/D", "NDEBUG", "/D", "_XBOX", "/D", "XBOX", f"/I{INC}", r"/IC:\Users\User\Documents\Project\xbox360-dev\sdk-xdk\XDK\TechPreview\Jul12Compiler\include\xbox", f"/I{ATG}"]
+UNARR_INC = os.path.join(DEV_ROOT, "X-Store", "unarr")
+UNARR_COMPAT = os.path.join(UNARR_INC, "xbox_compat")
+cflags = ["/nologo", "/c", "/O2", "/MT", "/EHsc-", "/GR-", "/GS-", "/Gy", "/W3", "/D", "NDEBUG", "/D", "_XBOX", "/D", "XBOX", f"/I{INC}", f"/I{os.path.join(XEDK, 'TechPreview', 'Jul12Compiler', 'include', 'xbox')}", f"/I{ATG}", f"/I{UNARR_INC}", f"/I{UNARR_COMPAT}"]
 srcs = [
     "main.cpp",
     "god_engine.cpp",
@@ -62,8 +64,8 @@ for s in srcs:
 pe_out = os.path.join(OUT, "ISO2GOD.exe")
 xex_out = os.path.join(OUT, "OmniConvert360.xex")
 cfg_out = os.path.join(OUT, "xexconfig.xml")
-libs = ["xapilib.lib", "d3d9.lib", "d3dx9.lib", "xgraphics.lib", "xboxkrnl.lib", "xaudio2.lib", r"C:\Users\User\Documents\Project\xbox360-dev\X-Store\Release\miniz.lib"]
-run_tool("link.exe", ["/nologo", "/INCREMENTAL:NO", "/DEBUG:NONE", "/OPT:REF", "/OPT:ICF", "/ENTRY:mainCRTStartup", "/SUBSYSTEM:XBOX", f"/LIBPATH:{LIB}", r"/LIBPATH:C:\Users\User\Documents\Project\xbox360-dev\sdk-xdk\XDK\lib\xbox", f"/OUT:{pe_out}"] + objs + libs)
+libs = ["xapilib.lib", "d3d9.lib", "d3dx9.lib", "xgraphics.lib", "xboxkrnl.lib", "xaudio2.lib", os.path.join(DEV_ROOT, "X-Store", "Release", "miniz.lib"), os.path.join(DEV_ROOT, "X-Store", "Release", "unarr.lib")]
+run_tool("link.exe", ["/nologo", "/INCREMENTAL:NO", "/DEBUG:NONE", "/OPT:REF", "/OPT:ICF", "/ENTRY:mainCRTStartup", "/SUBSYSTEM:XBOX", f"/LIBPATH:{LIB}", f"/OUT:{pe_out}"] + objs + libs)
 
 spa_section = ""
 icon64_path = os.path.abspath("Media/icon_64.png")

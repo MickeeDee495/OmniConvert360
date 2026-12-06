@@ -21,6 +21,7 @@ extern "C" {
 #include "lzma/7zBuf.h"
 #include "lzma/7zCrc.h"
 #include "lzma/7zFile.h"
+#include "unarr.h"
 
 typedef struct _STRING { USHORT Length; USHORT MaximumLength; PCHAR Buffer; } STRING, *PSTRING;
 LONG __stdcall ObCreateSymbolicLink(PSTRING SymbolicLinkName, PSTRING DeviceName);
@@ -454,6 +455,67 @@ static bool ParseZipCentralDirectory(MultiVolStream &mv, std::vector<ZipExtractI
     return !items.empty();
 }
 
+static bool ExtractCompressedRarWithUnarr(const char *rarPath, const char *destDir, ArcLogFn logFn) {
+    ar_stream *stream = ar_open_file(rarPath);
+    if (!stream) return false;
+    ar_archive *ar = ar_open_rar_archive(stream);
+    if (!ar) { ar_close(stream); return false; }
+
+    int count = 0;
+    std::vector<uint8_t> buf(262144);
+    bool ok = true;
+    while (ar_parse_entry(ar)) {
+        const char *rawName = ar_entry_get_name(ar);
+        if (!rawName || !rawName[0]) continue;
+        std::string rawRel(rawName);
+        for (size_t k = 0; k < rawRel.size(); ++k) if (rawRel[k] == '/') rawRel[k] = '\\';
+        std::string rel = SanitizeRelPath(rawRel);
+        if (rel.empty()) continue;
+        std::string dst = std::string(destDir) + "\\" + rel;
+        size_t unpSz = ar_entry_get_size(ar);
+        if (rawName[strlen(rawName) - 1] == '/' || rawName[strlen(rawName) - 1] == '\\') {
+            EnsureDirTree(dst);
+            continue;
+        }
+        if (logFn) logFn("RAR (unarr) Extracting #%d: %s (%.1f MB)\n", ++count, rel.c_str(), (double)unpSz / (1024.0 * 1024.0));
+        EnsureParentDir(dst);
+        FILE *outFp = NULL;
+        uint64_t outPartBytes = 0;
+        int splitIdx = 1;
+        size_t rem = unpSz;
+        if (rem == 0) {
+            FILE *ef = fopen(dst.c_str(), "wb"); if (ef) fclose(ef);
+            continue;
+        }
+        while (rem > 0) {
+            size_t chunk = (rem < buf.size()) ? rem : buf.size();
+            if (!ar_entry_uncompress(ar, &buf.front(), chunk)) { ok = false; break; }
+            size_t wOff = 0;
+            while (wOff < chunk) {
+                if (!outFp || ((uint64_t)unpSz > FATX_SPLIT_LIMIT && outPartBytes >= FATX_SPLIT_LIMIT)) {
+                    if (outFp) fclose(outFp);
+                    if ((uint64_t)unpSz <= FATX_SPLIT_LIMIT) outFp = fopen(dst.c_str(), "wb");
+                    else { std::vector<char> sp(512, 0); _snprintf(&sp.front(), 512, "%s.%03d", dst.c_str(), splitIdx++); outFp = fopen(&sp.front(), "wb"); }
+                    if (!outFp) { ok = false; break; }
+                    outPartBytes = 0;
+                }
+                size_t take = chunk - wOff;
+                if ((uint64_t)unpSz > FATX_SPLIT_LIMIT && outPartBytes + take > FATX_SPLIT_LIMIT)
+                    take = (size_t)(FATX_SPLIT_LIMIT - outPartBytes);
+                if (fwrite(&buf.front() + wOff, 1, take, outFp) != take) { ok = false; break; }
+                wOff += take; outPartBytes += take;
+            }
+            if (!ok) break;
+            rem -= chunk;
+        }
+        if (outFp) fclose(outFp);
+        if (!ok) break;
+    }
+    ar_close_archive(ar);
+    ar_close(stream);
+    return ok && count > 0;
+}
+
 bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn logFn) {
     EnsureDirTree(destDir);
     MultiVolStream mv;
@@ -676,7 +738,11 @@ bool ExtractArchiveToDir(const char *archivePath, const char *destDir, ArcLogFn 
                             unpSz |= ((uint64_t)GetLE32(&fh.front() + 36) << 32);
                             nameOff = 40;
                         }
-                        if (method != 0x30) { if (outFp) fclose(outFp); if (logFn) logFn("\x8D" "RAR Error: Compressed RAR (0x%02X); re-pack as Store RAR or 7z/ZIP\x9D" "\n", method); return false; }
+                        if (method != 0x30) {
+                            if (outFp) fclose(outFp);
+                            if (logFn) logFn("Compressed RAR (0x%02X) detected -> extracting via unarr...\n", method);
+                            return ExtractCompressedRarWithUnarr(archivePath, destDir, logFn);
+                        }
                         std::string rawRel;
                         for (size_t k = 0; k < nameSz && nameOff + k < hSize && fh[nameOff + k]; ++k) rawRel += (fh[nameOff + k] == '/' ? '\\' : (char)fh[nameOff + k]);
                         std::string rel = SanitizeRelPath(rawRel);
