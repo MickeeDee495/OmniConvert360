@@ -823,7 +823,8 @@ struct SaverRunnerState
                     float intensity = norm * (0.55f + 0.45f * sinf(nx * 18.0f + ny * 9.0f + animTime * 2.4f));
                     if (intensity < 0.16f) continue;
                     unsigned char ar, ag, ab;
-                    if (cfg.color == 0 || cfg.color == 3) HsvToRgb(128.0f + (1.0f - norm) * 165.0f + 22.0f * sinf(animTime * 0.5f + nx * 3.0f), 0.90f, 1.0f, ar, ag, ab);
+                    if (cfg.color == 0) HsvToRgb(fmodf(nx * 360.0f + (1.0f - norm) * 120.0f + animTime * 45.0f, 360.0f), 0.95f, 1.0f, ar, ag, ab);
+                    else if (cfg.color == 3) HsvToRgb(128.0f + (1.0f - norm) * 165.0f + 22.0f * sinf(animTime * 0.5f + nx * 3.0f), 0.90f, 1.0f, ar, ag, ab);
                     else { DWORD cs = (DWORD)(c * 19 + r * 7); PickTrailColor(cfg.color, cs, ar, ag, ab); }
                     ATG::Console::ScreenGlyph sg = { baseCellW * (float)c, baseCellH * (float)r, 0.94f, MakeLitColor(ar, ag, ab, intensity, intensity > 0.90f), aRamp[ClampInt((int)(intensity * 8.0f), 1, 8)], 0 };
                     frameGlyphs.push_back(sg);
@@ -875,7 +876,8 @@ struct SaverRunnerState
                             if (dy > 0.15f && ((r + (int)(animTime * 1.5f)) % 3 == 0)) continue;
                             float t = (dy + 1.0f) * 0.5f;
                             unsigned char sr, sgC, sb;
-                            if (cfg.color == 0 || cfg.color == 2) HsvToRgb(52.0f * sunVis - t * 48.0f, 0.95f, 1.0f, sr, sgC, sb);
+                            if (cfg.color == 0) HsvToRgb(fmodf(t * 180.0f + animTime * 45.0f, 360.0f), 0.95f, 1.0f, sr, sgC, sb);
+                            else if (cfg.color == 2) HsvToRgb(52.0f * sunVis - t * 48.0f, 0.95f, 1.0f, sr, sgC, sb);
                             else { DWORD cs = (DWORD)r; PickTrailColor(cfg.color, cs, sr, sgC, sb); }
                             ATG::Console::ScreenGlyph sg = { px, py, 1.00f, MakeLitColor(sr, sgC, sb, (1.0f - t * 0.15f) * sunVis, t < 0.22f && sunVis > 0.6f), (d2 < 0.72f) ? '#' : '=', 0 };
                             frameGlyphs.push_back(sg);
@@ -983,7 +985,8 @@ struct SaverRunnerState
                         if (dy > 0.15f && ((r + (int)(animTime * 1.5f)) % 3 == 0)) continue;
                         float t = (dy + 1.0f) * 0.5f;
                         unsigned char sr, sgC, sb;
-                        if (cfg.color == 0 || cfg.color == 2) HsvToRgb(52.0f - t * 62.0f, 0.95f, 1.0f, sr, sgC, sb);
+                        if (cfg.color == 0) HsvToRgb(fmodf(t * 180.0f + animTime * 45.0f, 360.0f), 0.95f, 1.0f, sr, sgC, sb);
+                        else if (cfg.color == 2) HsvToRgb(52.0f - t * 62.0f, 0.95f, 1.0f, sr, sgC, sb);
                         else { DWORD cs = (DWORD)r; PickTrailColor(cfg.color, cs, sr, sgC, sb); }
                         ATG::Console::ScreenGlyph sg = { px, py, 1.00f, MakeLitColor(sr, sgC, sb, 1.0f - t * 0.15f, t < 0.22f), (d2 < 0.72f) ? '#' : ((d2 < 0.90f) ? '=' : ':'), 0 };
                         frameGlyphs.push_back(sg);
@@ -1005,7 +1008,8 @@ struct SaverRunnerState
                     if (inG)
                     {
                         float gf = 1.0f - (dC / gW);
-                        if (cfg.color == 0 || cfg.color == 2) HsvToRgb(48.0f - depth * 38.0f, 0.92f, 1.0f, wr, wg, wb);
+                        if (cfg.color == 0) HsvToRgb(fmodf(depth * 180.0f + animTime * 45.0f, 360.0f), 0.92f, 1.0f, wr, wg, wb);
+                        else if (cfg.color == 2) HsvToRgb(48.0f - depth * 38.0f, 0.92f, 1.0f, wr, wg, wb);
                         else { DWORD cs = (DWORD)r; PickTrailColor(cfg.color, cs, wr, wg, wb); }
                         br = 0.45f + gf * 0.55f;
                         ch = (gf > 0.7f && wv > 0.3f) ? '*' : ((wv > 0.0f) ? '=' : '~');
