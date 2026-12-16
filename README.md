@@ -1,4 +1,4 @@
-c<p align="center">
+<p align="center">
   <img src="icon.png" width="128" height="128" alt="OmniConvert360 Icon" />
 </p>
 
